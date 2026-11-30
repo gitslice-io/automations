@@ -1,0 +1,20 @@
+# Official first-party reusable template: /gitslice/automations/vercel-deploy@v2.0.0
+version: 1
+description: Trigger a Vercel Deploy Hook and emit job_id and job_state outputs for downstream pipeline steps
+inputs:
+  project_url:
+    type: string
+    description: Optional Vercel dashboard or live site URL (https://) to attach as the run details link
+  build_cache:
+    type: choice
+    description: Control Vercel build cache behavior (default uses project setting; disabled passes buildCache=false)
+    options: [default, disabled]
+    default: default
+  custom_query:
+    type: string
+    description: Optional extra URL query parameters (e.g. target=staging) appended to the deploy hook request
+secrets: [VERCEL_DEPLOY_HOOK_PATH]
+network: [api.vercel.com]
+timeout: 2m
+action:
+  worker: workers/vercel-deploy.js

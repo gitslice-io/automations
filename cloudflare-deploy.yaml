@@ -1,0 +1,46 @@
+# Official first-party reusable template: /gitslice/automations/cloudflare-deploy@v2.0.0
+version: 1
+description: Build and deploy a Cloudflare Worker or Pages project with wrangler using a sealed CLOUDFLARE_API_TOKEN
+inputs:
+  account_id:
+    type: string
+    description: 32-character Cloudflare account ID
+    required: true
+    pattern: "^[0-9a-fA-F]{32}$"
+  directory:
+    type: string
+    description: Subdirectory within the caller folder containing wrangler.toml or wrangler.jsonc
+    default: "."
+  environment:
+    type: string
+    description: Optional wrangler --env name (e.g. production or staging)
+  config:
+    type: string
+    description: Optional wrangler config file path relative to directory
+  install_command:
+    type: string
+    description: Dependency install command before build/deploy (set to none to skip)
+    default: "npm ci --no-audit --no-fund --loglevel=error"
+  build_command:
+    type: string
+    description: Optional build command to run before wrangler (e.g. npm run build)
+  mode:
+    type: choice
+    description: Wrangler operation to run (deploy, versions-upload, or dry-run)
+    options: [deploy, versions-upload, dry-run]
+    default: deploy
+  message:
+    type: string
+    description: Optional deployment annotation message passed to wrangler
+  healthcheck_url:
+    type: string
+    description: Optional https:// URL to GET after deploy (caller must include its host in network)
+secrets: [CLOUDFLARE_API_TOKEN]
+network: [api.cloudflare.com, registry.npmjs.org]
+timeout: 15m
+action:
+  bash:
+    runtime: node
+    size: standard-1
+    checkout: folder
+    script: scripts/cloudflare-deploy.sh

@@ -1,25 +1,31 @@
 # Official First-Party Gitslice Automations (`gitslice/automations`)
 
-Reusable `on: [call]` automation templates published by Gitslice so any folder
+Standalone reusable automation templates published by Gitslice so any folder
 in any account can integrate with external platforms in a few lines of YAML—with
 **sealed secrets** and **caller-bounded network allowlists** (zero `reveal:` or
 `egress: direct` required).
 
-## Catalog (`@v1.0.0`)
+Each template lives as a standalone `<name>.yaml` file directly in
+`/gitslice/automations` (outside `.gitslice/`), with its worker modules under
+`workers/` and container bash scripts under `scripts/`.
+
+## Catalog (`@v2.0.0`)
 
 | Template | Reference | Secret slot | Network hosts | Outputs |
 | --- | --- | --- | --- | --- |
-| **Slack Notify** | `/gitslice/automations/slack-notify@v1.0.0` | `SLACK_WEBHOOK_PATH` | `hooks.slack.com` | `delivered` |
-| **GitHub Actions Dispatch** | `/gitslice/automations/github-dispatch@v1.0.0` | `GITHUB_TOKEN` | `api.github.com` | `dispatched_url`, `mode` |
-| **Linear Issue Sync** | `/gitslice/automations/linear-sync@v1.0.0` | `LINEAR_API_KEY` | `api.linear.app` | `issue_keys`, `issue_urls`, `synced_count` |
-| **Vercel Deploy** | `/gitslice/automations/vercel-deploy@v1.0.0` | `VERCEL_DEPLOY_HOOK_PATH` | `api.vercel.com` | `job_id`, `job_state` |
-| **Cloudflare Deploy** | `/gitslice/automations/cloudflare-deploy@v1.0.0` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com`, `registry.npmjs.org` | `version_id`, `deployment_url` |
+| **Slack Notify** | `/gitslice/automations/slack-notify@v2.0.0` | `SLACK_WEBHOOK_PATH` | `hooks.slack.com` | `delivered` |
+| **GitHub Actions Dispatch** | `/gitslice/automations/github-dispatch@v2.0.0` | `GITHUB_TOKEN` | `api.github.com` | `dispatched_url`, `mode` |
+| **GitHub Actions CI Bridge** | `/gitslice/automations/github-actions-ci@v2.0.0` | `GITHUB_TOKEN` | `api.github.com` | `git_sha`, `repo`, `ref`, `outcome`, `total_checks`, `failed_checks` |
+| **Validate Config** | `/gitslice/automations/validate-config@v2.0.0` | _(none)_ | `gitslice.io`, `api.gitslice.io` | `gs_version`, `severity`, `target` |
+| **Linear Issue Sync** | `/gitslice/automations/linear-sync@v2.0.0` | `LINEAR_API_KEY` | `api.linear.app` | `issue_keys`, `issue_urls`, `synced_count` |
+| **Vercel Deploy** | `/gitslice/automations/vercel-deploy@v2.0.0` | `VERCEL_DEPLOY_HOOK_PATH` | `api.vercel.com` | `job_id`, `job_state` |
+| **Cloudflare Deploy** | `/gitslice/automations/cloudflare-deploy@v2.0.0` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com`, `registry.npmjs.org` | `version_id`, `deployment_url` |
 
 Inspect any template's full input schema, secrets, network hosts, and available
 tags from the CLI:
 
 ```bash
-gs auto inspect /gitslice/automations/slack-notify@v1.0.0
+gs auto inspect /gitslice/automations/slack-notify@v2.0.0
 ```
 
 ---
@@ -41,7 +47,7 @@ automations:
     secrets: [SLACK_WEBHOOK_PATH]
     network: [hooks.slack.com]
     action:
-      uses: /gitslice/automations/slack-notify@v1.0.0
+      uses: /gitslice/automations/slack-notify@v2.0.0
       with:
         status: success
         include_files: true
@@ -60,7 +66,7 @@ automations:
     secrets: [GITHUB_TOKEN]
     network: [api.github.com]
     action:
-      uses: /gitslice/automations/github-dispatch@v1.0.0
+      uses: /gitslice/automations/github-dispatch@v2.0.0
       with:
         owner: acme
         repo: app-mirror
@@ -69,7 +75,46 @@ automations:
         ref: main
 ```
 
-### 3. Linear Issue Sync (`linear-sync`)
+### 3. GitHub Actions CI Bridge (`github-actions-ci`)
+
+Wait for GitHub Actions check runs on a mirrored draft changeset commit and
+report an automation-owned Gitslice check that can block `gs submit`:
+
+```yaml
+version: 1
+automations:
+  github-ci:
+    on: [changeset.mirrored]
+    checks: [github-ci]
+    secrets:
+      GITHUB_TOKEN: GITHUB_MIRROR_TOKEN
+    network: [api.github.com]
+    action:
+      uses: /gitslice/automations/github-actions-ci@v2.0.0
+      with:
+        check_name: github-ci
+        # checks: "test,lint"
+```
+
+### 4. Validate `.gitslice/` Config (`validate-config`)
+
+Validate `.gitslice/` config files in CI using a pinned `gs` CLI release:
+
+```yaml
+version: 1
+automations:
+  validate-gitslice-config:
+    on: [changeset.created, changeset.updated]
+    paths: ["**/.gitslice/*.yaml"]
+    network: [gitslice.io, api.gitslice.io]
+    action:
+      uses: /gitslice/automations/validate-config@v2.0.0
+      with:
+        severity: error
+        target: local
+```
+
+### 5. Linear Issue Sync (`linear-sync`)
 
 Automatically find Linear issue keys like `ENG-123` in changeset titles and
 descriptions, attach the Gitslice changeset link, post a status comment, and
@@ -83,13 +128,13 @@ automations:
     secrets: [LINEAR_API_KEY]
     network: [api.linear.app]
     action:
-      uses: /gitslice/automations/linear-sync@v1.0.0
+      uses: /gitslice/automations/linear-sync@v2.0.0
       with:
         team_prefix: ENG
         target_state: Done
 ```
 
-### 4. Vercel Deploy (`vercel-deploy`)
+### 6. Vercel Deploy (`vercel-deploy`)
 
 Store the path after `https://api.vercel.com/v1/integrations/deploy/` (for
 example `prj_xxxxxxxxxxxx/YYYYYYYYYY`) in `VERCEL_DEPLOY_HOOK_PATH`:
@@ -103,12 +148,12 @@ automations:
     secrets: [VERCEL_DEPLOY_HOOK_PATH]
     network: [api.vercel.com]
     action:
-      uses: /gitslice/automations/vercel-deploy@v1.0.0
+      uses: /gitslice/automations/vercel-deploy@v2.0.0
       with:
         project_url: https://app.acme.com
 ```
 
-### 5. Cloudflare Workers Deploy (`cloudflare-deploy`)
+### 7. Cloudflare Workers Deploy (`cloudflare-deploy`)
 
 Build and deploy a Worker with `wrangler` inside Gitslice's curated `node`
 container runtime:
@@ -121,7 +166,7 @@ automations:
     secrets: [CLOUDFLARE_API_TOKEN]
     network: [api.cloudflare.com, registry.npmjs.org, api.acme.com]
     action:
-      uses: /gitslice/automations/cloudflare-deploy@v1.0.0
+      uses: /gitslice/automations/cloudflare-deploy@v2.0.0
       with:
         account_id: "0123456789abcdef0123456789abcdef"
         directory: worker
@@ -130,38 +175,9 @@ automations:
         healthcheck_url: https://api.acme.com/healthz
 ```
 
-### Composing Templates in a Multi-Step Pipeline
-
-```yaml
-version: 1
-automations:
-  release-web:
-    on: [manual]
-    manual: { roles: [admin, writer], confirm: "Deploy web to production?" }
-    secrets: [VERCEL_DEPLOY_HOOK_PATH, SLACK_WEBHOOK_PATH]
-    network: [api.vercel.com, hooks.slack.com]
-    action:
-      steps:
-        - id: deploy
-          secrets: [VERCEL_DEPLOY_HOOK_PATH]
-          network: [api.vercel.com]
-          uses: /gitslice/automations/vercel-deploy@v1.0.0
-          with:
-            project_url: https://app.acme.com
-        - id: notify
-          if: always
-          secrets: [SLACK_WEBHOOK_PATH]
-          network: [hooks.slack.com]
-          uses: /gitslice/automations/slack-notify@v1.0.0
-          with:
-            status: success
-            title: Production Web Deploy
-            message: "Triggered Vercel job ${{ steps.deploy.outputs.job_id }} (${{ steps.deploy.outputs.job_state }})"
-            link_url: https://app.acme.com
-```
-
-## Running Tests Locally
+## Running Tests & Validation Locally
 
 ```bash
 node --test test/automations.test.mjs
+gs validate --kind template .
 ```

@@ -1,0 +1,41 @@
+# Official first-party reusable template: /gitslice/automations/validate-config@v2.0.0
+# Validate .gitslice/ configuration files in CI using a pinned gs CLI release.
+version: 1
+description: Validate .gitslice/ configuration files using a pinned gs CLI release (as error or warning)
+inputs:
+  gs_version:
+    type: string
+    description: Released gs CLI version to download from gitslice.io/releases (e.g. v0.5.0, or latest)
+    default: latest
+    pattern: "^(latest|v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?)$"
+  severity:
+    type: choice
+    description: Report validation issues as errors (fail CI) or warnings (pass CI with advisory output)
+    options: [error, warn]
+    default: error
+  target:
+    type: choice
+    description: Schema target to validate against (local CLI schema, connected server schema, or both)
+    options: [local, server, both]
+    default: local
+  path:
+    type: string
+    description: Path (file or directory) within the checked-out folder to validate
+    default: "."
+  kind:
+    type: choice
+    description: Restrict validation to one .gitslice config kind, or validate all supported configs
+    options: [all, automations, checks, owners, merge, template]
+    default: all
+  strict_server:
+    type: boolean
+    description: Fail if server validation cannot be reached when target is both
+    default: false
+network: [gitslice.io, api.gitslice.io]
+timeout: 5m
+action:
+  bash:
+    runtime: base
+    size: lite
+    checkout: folder
+    script: scripts/validate-config.sh

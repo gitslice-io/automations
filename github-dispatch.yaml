@@ -1,0 +1,42 @@
+# Official first-party reusable template: /gitslice/automations/github-dispatch@v2.0.0
+version: 1
+description: Trigger a GitHub Actions workflow_dispatch or repository_dispatch event on a GitHub repository
+inputs:
+  owner:
+    type: string
+    description: GitHub organization or user name
+    required: true
+    pattern: "^[A-Za-z0-9][A-Za-z0-9-]{0,38}$"
+  repo:
+    type: string
+    description: GitHub repository name
+    required: true
+    pattern: "^[A-Za-z0-9._-]{1,100}$"
+  mode:
+    type: choice
+    description: Dispatch API to invoke (workflow_dispatch runs one workflow file; repository_dispatch broadcasts a custom event_type)
+    options: [workflow_dispatch, repository_dispatch]
+    default: workflow_dispatch
+  workflow:
+    type: string
+    description: Workflow file name or ID (required when mode=workflow_dispatch, e.g. deploy.yml)
+  ref:
+    type: string
+    description: Git branch or tag ref for workflow_dispatch
+    default: main
+  event_type:
+    type: string
+    description: Custom event_type for repository_dispatch (required when mode=repository_dispatch)
+  payload_json:
+    type: string
+    description: Optional JSON object of extra workflow inputs (workflow_dispatch) or client_payload fields (repository_dispatch)
+    default: "{}"
+  include_event_context:
+    type: boolean
+    description: Merge gitslice_event, gitslice_commit, gitslice_changeset, gitslice_tag, and gitslice_sender into the payload
+    default: true
+secrets: [GITHUB_TOKEN]
+network: [api.github.com]
+timeout: 2m
+action:
+  worker: workers/github-dispatch.js

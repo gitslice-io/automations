@@ -1,0 +1,39 @@
+# Official first-party reusable template: /gitslice/automations/linear-sync@v2.0.0
+version: 1
+description: Detect Linear issue keys (such as ENG-123) in changesets, tags, or inputs and post a Gitslice link, comment, and optional state transition
+inputs:
+  issue_keys:
+    type: string
+    description: Optional comma- or space-separated Linear issue keys (e.g. ENG-123,ENG-456); auto-detected from event text when omitted
+  team_prefix:
+    type: string
+    description: Optional Linear team key prefix filter (e.g. ENG) when auto-detecting issue keys
+    pattern: "^[A-Za-z][A-Za-z0-9]{0,9}$"
+  comment:
+    type: string
+    description: Optional custom Markdown comment body; defaults to a formatted Gitslice event summary
+  post_comment:
+    type: boolean
+    description: Post a comment on each matched Linear issue
+    default: true
+  attach_link:
+    type: boolean
+    description: Attach the Gitslice changeset or slice URL as a native Linear link attachment
+    default: true
+  target_state:
+    type: string
+    description: Optional Linear workflow state name to transition matched issues into (e.g. In Review or Done)
+  fail_if_none:
+    type: boolean
+    description: Fail the run if no Linear issue keys are found in the event or inputs
+    default: false
+  auth_scheme:
+    type: choice
+    description: Authorization header scheme (raw for Linear personal/workspace API keys, bearer for OAuth tokens)
+    options: [raw, bearer]
+    default: raw
+secrets: [LINEAR_API_KEY]
+network: [api.linear.app]
+timeout: 2m
+action:
+  worker: workers/linear-sync.js

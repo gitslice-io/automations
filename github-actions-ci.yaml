@@ -1,0 +1,51 @@
+# Official first-party reusable template: /gitslice/automations/github-actions-ci@v2.0.0
+# Wait for GitHub Actions check runs on a mirrored draft changeset commit and
+# report an automation-owned Gitslice check that can block gs submit.
+version: 1
+description: Wait for GitHub Actions check runs on a mirrored changeset commit and report a Gitslice check
+inputs:
+  check_name:
+    type: string
+    description: "Name of the Gitslice check to report (must be listed in the caller's checks: field)"
+    default: github-ci
+    pattern: "^[A-Za-z0-9][A-Za-z0-9._/-]{0,63}$"
+  checks:
+    type: string
+    description: Optional comma-separated GitHub Actions check-run names to require (empty requires all check runs on the commit)
+    default: ""
+  repo:
+    type: string
+    description: Optional owner/repo override (defaults to event.mirror.owner/event.mirror.repo)
+    default: ""
+    pattern: "^(|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)$"
+  poll_interval_seconds:
+    type: number
+    description: Seconds between GitHub check-runs API polls (1-120)
+    default: "15"
+  startup_timeout_seconds:
+    type: number
+    description: Seconds to wait for GitHub Actions check runs to appear on the mirrored commit (1-600)
+    default: "120"
+  timeout_seconds:
+    type: number
+    description: Maximum total seconds to wait for GitHub Actions check runs to complete (1-900)
+    default: "840"
+  if_no_checks:
+    type: choice
+    description: Outcome when no matching GitHub Actions check runs appear before startup_timeout_seconds
+    options: [fail, pass]
+    default: fail
+  severity:
+    type: choice
+    description: Fail the Gitslice check on GitHub Actions failure (error) or pass with an advisory warning (warn)
+    options: [error, warn]
+    default: error
+secrets: [GITHUB_TOKEN]
+network: [api.github.com]
+timeout: 15m
+action:
+  bash:
+    runtime: base
+    size: lite
+    checkout: none
+    script: scripts/github-actions-ci.sh

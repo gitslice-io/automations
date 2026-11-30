@@ -5,10 +5,10 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 
-import slackNotify, { buildSlackPayload } from "../.gitslice/workers/slack-notify.js";
-import githubDispatch, { buildGitHubDispatchRequest } from "../.gitslice/workers/github-dispatch.js";
-import linearSync, { extractLinearIssueKeys, buildLinearComment } from "../.gitslice/workers/linear-sync.js";
-import vercelDeploy, { buildVercelHookUrl } from "../.gitslice/workers/vercel-deploy.js";
+import slackNotify, { buildSlackPayload } from "../workers/slack-notify.js";
+import githubDispatch, { buildGitHubDispatchRequest } from "../workers/github-dispatch.js";
+import linearSync, { extractLinearIssueKeys, buildLinearComment } from "../workers/linear-sync.js";
+import vercelDeploy, { buildVercelHookUrl } from "../workers/vercel-deploy.js";
 
 function makeMockGs({ secrets = {}, changeset = null } = {}) {
   const outputs = {};
@@ -308,7 +308,7 @@ echo "$*" >> "${outLog}"
     );
     chmodSync(join(binDir, "gs-auto"), 0o755);
 
-    const scriptPath = resolve(".gitslice/scripts/cloudflare-deploy.sh");
+    const scriptPath = resolve("scripts/cloudflare-deploy.sh");
     const res = spawnSync("bash", [scriptPath], {
       cwd: dir,
       encoding: "utf8",
