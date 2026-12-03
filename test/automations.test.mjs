@@ -360,3 +360,54 @@ echo "$*" >> "${outLog}"
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("validate-config.sh emits gs_version, severity, and target via gs-auto set-output", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-validate-test-"));
+  try {
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const outLog = join(dir, "gs-auto.log");
+    const mockGs = join(binDir, "gs");
+
+    writeFileSync(
+      mockGs,
+      `#!/usr/bin/env bash
+if [ "$1" = "validate" ] && [ "$2" = "--help" ]; then
+  exit 0
+fi
+echo "MOCK_GS args: $*"
+`,
+    );
+    chmodSync(mockGs, 0o755);
+
+    writeFileSync(
+      join(binDir, "gs-auto"),
+      `#!/usr/bin/env bash
+echo "$*" >> "${outLog}"
+`,
+    );
+    chmodSync(join(binDir, "gs-auto"), 0o755);
+
+    const scriptPath = resolve("scripts/validate-config.sh");
+    const res = spawnSync("bash", [scriptPath], {
+      cwd: dir,
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GS_BIN: mockGs,
+        INPUT_GS_VERSION: "v0.5.0",
+        INPUT_SEVERITY: "warn",
+        INPUT_TARGET: "local",
+      },
+    });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.match(res.stdout, /MOCK_GS args: validate --severity=warn --target=local \./);
+    const gsAutoLog = readFileSync(outLog, "utf8");
+    assert.match(gsAutoLog, /set-output gs_version v0\.5\.0/);
+    assert.match(gsAutoLog, /set-output severity warn/);
+    assert.match(gsAutoLog, /set-output target local/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

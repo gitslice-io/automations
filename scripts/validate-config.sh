@@ -124,9 +124,9 @@ if [ -z "$GS_BIN_PATH" ]; then
 fi
 
 if command -v gs-auto >/dev/null 2>&1; then
-  gs-auto output gs_version "$RESOLVED_VERSION" || true
-  gs-auto output severity "$SEVERITY" || true
-  gs-auto output target "$TARGET" || true
+  gs-auto set-output gs_version "$RESOLVED_VERSION" || true
+  gs-auto set-output severity "$SEVERITY" || true
+  gs-auto set-output target "$TARGET" || true
 fi
 
 if ! "$GS_BIN_PATH" validate --help >/dev/null 2>&1; then
