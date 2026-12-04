@@ -1,0 +1,42 @@
+# Official first-party reusable template: /gitslice/automations/context-reflect@v2.0.0
+# Distill failed CI check diagnostics or review feedback into a proposed update
+# to the folder's AGENTS.md / CLAUDE.md and open a DRAFT changeset (never
+# auto-submitted) for human owner review.
+version: 1
+description: Propose an AGENTS.md or CLAUDE.md guardrail update from failed check diagnostics or review notes as a draft changeset (never auto-submitted)
+inputs:
+  target_file:
+    type: choice
+    description: Agent guide file in the folder to propose an addition to
+    options: [AGENTS.md, CLAUDE.md]
+    default: AGENTS.md
+  directory:
+    type: string
+    description: Relative subdirectory within the checked-out folder where the guide lives
+    default: "."
+  review_notes:
+    type: string
+    description: Optional review feedback or incident takeaway to distill into the agent guide
+  only_on_failure:
+    type: boolean
+    description: When triggered by check_run.completed, skip unless the check failed
+    default: true
+  section_heading:
+    type: string
+    description: Markdown heading under which proposed guardrails are appended
+    default: "## Learned Guardrails"
+  agent_cmd:
+    type: string
+    description: Optional shell command to synthesize Markdown bullets from stdin diagnostics (falls back to AGENT_CMD env or structured template)
+  dry_run:
+    type: boolean
+    description: Generate the proposed guide update without creating a draft changeset
+    default: false
+network: [gitslice.io, api.gitslice.io]
+timeout: 5m
+action:
+  bash:
+    runtime: base
+    size: lite
+    checkout: folder
+    script: scripts/context-reflect.sh

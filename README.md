@@ -20,6 +20,7 @@ Each template lives as a standalone `<name>.yaml` file directly in
 | **Linear Issue Sync** | `/gitslice/automations/linear-sync@v2.0.0` | `LINEAR_API_KEY` | `api.linear.app` | `issue_keys`, `issue_urls`, `synced_count` |
 | **Vercel Deploy** | `/gitslice/automations/vercel-deploy@v2.0.0` | `VERCEL_DEPLOY_HOOK_PATH` | `api.vercel.com` | `job_id`, `job_state` |
 | **Cloudflare Deploy** | `/gitslice/automations/cloudflare-deploy@v2.0.0` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com`, `registry.npmjs.org` | `version_id`, `deployment_url` |
+| **Context Reflect** | `/gitslice/automations/context-reflect@v2.0.0` | _(none)_ | `gitslice.io`, `api.gitslice.io` | `target_file`, `skipped`, `draft_created` |
 
 Inspect any template's full input schema, secrets, network hosts, and available
 tags from the CLI:
@@ -173,6 +174,25 @@ automations:
         build_command: npm run build
         environment: production
         healthcheck_url: https://api.acme.com/healthz
+```
+
+### 8. Context Reflect (`context-reflect`)
+
+Propose concise guardrail updates to a folder's `AGENTS.md` or `CLAUDE.md` from
+failed CI checks or manual review feedback, opening a **draft changeset** (never
+auto-submitted) for human owner review:
+
+```yaml
+version: 1
+automations:
+  reflect-context:
+    on: [check_run.completed, manual]
+    network: [gitslice.io, api.gitslice.io]
+    action:
+      uses: /gitslice/automations/context-reflect@v2.0.0
+      with:
+        target_file: AGENTS.md
+        only_on_failure: true
 ```
 
 ## Running Tests & Validation Locally
