@@ -145,7 +145,7 @@ fetch_check_runs() {
 
   while [ "$page" -le 10 ]; do
     local url="${GITHUB_API_URL}/repos/${OWNER}/${REPO}/commits/${GIT_SHA}/check-runs?per_page=100&page=${page}"
-    local curl_args=(-sS -w '\n%{http_code}'
+    local curl_args=(-sS -o "$tmp_body" -w '%{http_code}'
       -H 'Accept: application/vnd.github+json'
       -H 'X-GitHub-Api-Version: 2022-11-28'
       -H 'User-Agent: gitslice-github-actions-ci')
@@ -153,13 +153,15 @@ fetch_check_runs() {
       curl_args+=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
     fi
 
-    local raw http_code
-    if ! raw="$(curl "${curl_args[@]}" "$url")"; then
+    local http_code
+    if ! http_code="$(curl "${curl_args[@]}" "$url")"; then
       rm -f "$tmp_body"
       return 1
     fi
-    http_code="${raw##*$'\n'}"
-    printf '%s' "${raw%$'\n'*}" > "$tmp_body"
+    if ! [[ "$http_code" =~ ^[0-9]{3}$ ]]; then
+      rm -f "$tmp_body"
+      return 1
+    fi
 
     if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
       local gh_msg
@@ -170,9 +172,19 @@ fetch_check_runs() {
     fi
 
     local page_runs page_count
-    page_runs="$(jq -c '.check_runs // []' "$tmp_body")"
-    page_count="$(printf '%s' "$page_runs" | jq 'length')"
-    all_runs="$(jq -cn --argjson a "$all_runs" --argjson b "$page_runs" '$a + $b')"
+    if ! page_runs="$(jq -c '.check_runs // []' "$tmp_body" 2>/dev/null)"; then
+      echo "GitHub API returned invalid JSON for ${OWNER}/${REPO}@${SHORT_SHA} (retrying)" >&2
+      rm -f "$tmp_body"
+      return 1
+    fi
+    if ! page_count="$(printf '%s' "$page_runs" | jq 'length' 2>/dev/null)" || ! [[ "$page_count" =~ ^[0-9]+$ ]]; then
+      rm -f "$tmp_body"
+      return 1
+    fi
+    if ! all_runs="$(jq -cn --argjson a "$all_runs" --argjson b "$page_runs" '$a + $b' 2>/dev/null)"; then
+      rm -f "$tmp_body"
+      return 1
+    fi
 
     if [ "$page_count" -lt 100 ]; then
       break
