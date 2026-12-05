@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 import slackNotify, { buildSlackPayload } from "../workers/slack-notify.js";
 import githubDispatch, { buildGitHubDispatchRequest } from "../workers/github-dispatch.js";
@@ -411,3 +413,448 @@ echo "$*" >> "${outLog}"
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+async function startMockHttpServer(handler) {
+  const server = createServer(handler);
+  await new Promise((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(0, "127.0.0.1", () => resolveListen());
+  });
+  const addr = server.address();
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+  return {
+    baseUrl,
+    close: () => new Promise((resolveClose) => server.close(() => resolveClose())),
+  };
+}
+
+function runBashAsync(scriptPath, { cwd, env }) {
+  return new Promise((resolveRun, rejectRun) => {
+    const child = spawn("bash", [scriptPath], { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk.toString("utf8");
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf8");
+    });
+    child.on("error", rejectRun);
+    child.on("close", (code) => resolveRun({ status: code, stdout, stderr }));
+  });
+}
+
+function setupGithubActionsFixture(dir) {
+  const binDir = join(dir, "bin");
+  mkdirSync(binDir);
+  const gsAutoLog = join(dir, "gs-auto.jsonl");
+  const eventFile = join(dir, "event.json");
+
+  writeFileSync(
+    eventFile,
+    JSON.stringify({
+      mirror: {
+        owner: "acme",
+        repo: "app",
+        git_sha: "abcdef1234567890abcdef1234567890abcdef12",
+        ref: "refs/heads/gitslice/cs-12345678",
+      },
+    }),
+  );
+
+  // Record every gs-auto invocation as a JSON array of argv so assertions can inspect exact flags.
+  writeFileSync(
+    join(binDir, "gs-auto"),
+    `#!/usr/bin/env bash
+node -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "$@" >> "${gsAutoLog}"
+if [ "$1" = "check" ] && [ "$2" = "create" ]; then
+  echo '{"id":"chk_mock_1"}'
+fi
+`,
+  );
+  chmodSync(join(binDir, "gs-auto"), 0o755);
+
+  return { binDir, gsAutoLog, eventFile };
+}
+
+function readGsAutoCalls(gsAutoLog) {
+  return readFileSync(gsAutoLog, "utf8")
+    .trim()
+    .split("\n")
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+const ghActionsScriptPath = fileURLToPath(new URL("../scripts/github-actions-ci.sh", import.meta.url));
+
+test("github-actions-ci.sh forwards failed steps, annotations, and redirected log tail without leaking Authorization or SAS params", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-ghci-fail-"));
+  const token = "ghp_super_secret_token_12345";
+  const sasSecret = "SUPER_SECRET_SAS_SIG_999";
+  let blobAuthHeader = "NOT_CALLED";
+  let apiJobAuthHeader = "";
+
+  const blobServer = await startMockHttpServer((req, res) => {
+    blobAuthHeader = req.headers.authorization;
+    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+    const rawLog = [
+      "\uFEFF2026-12-05T05:00:00.1234567Z ##[group]Run unit tests\r",
+      "2026-12-05T05:00:01.0000000Z \x1b[36;1mgo test ./...\x1b[0m\r",
+      `2026-12-05T05:00:02.0000000Z debug token echo: ${token}\r`,
+      "2026-12-05T05:00:03.1111111Z \x1b[31m--- FAIL: TestSubmitConflict (0.04s)\x1b[0m\r",
+      "2026-12-05T05:00:03.2222222Z     submit_test.go:42: expected status 200, got 409\r",
+      "2026-12-05T05:00:03.3333333Z FAIL\tgitslice.io/gitslice/service\t0.421s\r",
+      "2026-12-05T05:00:03.4444444Z ##[error]Process completed with exit code 1.\r",
+    ].join("\n");
+    res.end(rawLog);
+  });
+
+  const apiServer = await startMockHttpServer((req, res) => {
+    if (req.url.startsWith("/repos/acme/app/commits/abcdef1234567890abcdef1234567890abcdef12/check-runs")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          check_runs: [
+            {
+              id: 9000,
+              name: "Detect changed paths",
+              status: "completed",
+              conclusion: "success",
+              html_url: "https://github.com/acme/app/actions/runs/1/job/9000",
+            },
+            {
+              id: 9001,
+              name: "Go tests and build",
+              status: "completed",
+              conclusion: "failure",
+              html_url: "https://github.com/acme/app/actions/runs/1/job/9001",
+              output: {
+                title: "Go unit tests failed",
+                summary: "1 test failed in service",
+                text: `details mentioning ${token}`,
+              },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/repos/acme/app/actions/jobs/9001") {
+      apiJobAuthHeader = req.headers.authorization || "";
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: 9001,
+          steps: [
+            { number: 1, name: "Check out repository", status: "completed", conclusion: "success" },
+            { number: 2, name: "Run unit tests", status: "completed", conclusion: "failure" },
+            { number: 3, name: "Build commands", status: "completed", conclusion: "skipped" },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/repos/acme/app/check-runs/9001/annotations?per_page=30") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify([
+          {
+            path: "service/submit_test.go",
+            start_line: 42,
+            annotation_level: "failure",
+            title: "gitslice.io/gitslice/service TestSubmitConflict",
+            message: "submit_test.go:42: expected status 200, got 409",
+          },
+          {
+            path: ".github",
+            start_line: 1,
+            annotation_level: "warning",
+            title: "deprecation",
+            message: "minor runner warning",
+          },
+          {
+            path: "README.md",
+            start_line: 1,
+            annotation_level: "notice",
+            title: "info",
+            message: "should be filtered out",
+          },
+        ]),
+      );
+      return;
+    }
+    if (req.url === "/repos/acme/app/actions/jobs/9001/logs") {
+      res.writeHead(302, {
+        Location: `${blobServer.baseUrl}/logs/job-9001.txt?sv=2026-01-01&sig=${sasSecret}`,
+      });
+      res.end();
+      return;
+    }
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ message: "Not Found" }));
+  });
+
+  try {
+    const { binDir, gsAutoLog, eventFile } = setupGithubActionsFixture(dir);
+    const res = await runBashAsync(ghActionsScriptPath, {
+      cwd: dir,
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITSLICE_EVENT_FILE: eventFile,
+        GITHUB_API_URL: apiServer.baseUrl,
+        GITHUB_TOKEN: token,
+        INPUT_POLL_INTERVAL_SECONDS: "1",
+        INPUT_STARTUP_TIMEOUT_SECONDS: "5",
+        INPUT_TIMEOUT_SECONDS: "15",
+      },
+    });
+
+    assert.equal(res.status, 1);
+    assert.equal(apiJobAuthHeader, `Bearer ${token}`);
+    // Redirect target must NEVER receive Authorization header.
+    assert.equal(blobAuthHeader, undefined);
+
+    // Verify failed step names, annotations, check output, and cleaned log excerpt.
+    assert.match(res.stderr, /Failed GitHub Actions check: Go tests and build \[failure\]/);
+    assert.match(res.stderr, /URL: https:\/\/github\.com\/acme\/app\/actions\/runs\/1\/job\/9001/);
+    assert.match(res.stderr, /Output title: Go unit tests failed/);
+    assert.match(res.stderr, /#2 Run unit tests \[failure\]/);
+    assert.match(res.stderr, /\[failure\] service\/submit_test\.go:42 \(gitslice\.io\/gitslice\/service TestSubmitConflict\) submit_test\.go:42: expected status 200, got 409/);
+    assert.match(res.stderr, /\[warning\] \(deprecation\) minor runner warning/);
+    assert.doesNotMatch(res.stderr, /should be filtered out/);
+    assert.match(res.stderr, /--- FAIL: TestSubmitConflict \(0\.04s\)/);
+    assert.match(res.stderr, /FAIL\tgitslice\.io\/gitslice\/service\t0\.421s/);
+    // Timestamps and ANSI escapes must be stripped.
+    assert.doesNotMatch(res.stderr, /2026-12-05T05:00:/);
+    assert.doesNotMatch(res.stderr, /\x1b\[/);
+
+    // Secrets and SAS query parameters must NEVER leak.
+    const combinedOutput = res.stdout + "\n" + res.stderr + "\n" + readFileSync(gsAutoLog, "utf8");
+    assert.doesNotMatch(combinedOutput, new RegExp(token));
+    assert.doesNotMatch(combinedOutput, new RegExp(sasSecret));
+    assert.doesNotMatch(combinedOutput, /sv=2026-01-01/);
+    assert.match(res.stderr, /debug token echo: \*\*\*/);
+
+    // Check update summary must include failed step and annotation snippet.
+    const calls = readGsAutoCalls(gsAutoLog);
+    const updateCall = calls.find((c) => c[0] === "check" && c[1] === "update");
+    assert.ok(updateCall, "expected gs-auto check update call");
+    const summaryIdx = updateCall.indexOf("--summary");
+    assert.ok(summaryIdx >= 0);
+    const summary = updateCall[summaryIdx + 1];
+    assert.match(summary, /Go tests and build \[failure\]/);
+    assert.match(summary, /step: Run unit tests/);
+    assert.match(summary, /TestSubmitConflict/);
+  } finally {
+    await apiServer.close();
+    await blobServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("github-actions-ci.sh falls back gracefully when redirected log host is egress-blocked (HTTP 403)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-ghci-blocked-"));
+  const token = "ghp_blocked_test_token_67890";
+  const sasSecret = "BLOCKED_SAS_TOKEN_XYZ";
+  let blobAuthHeader = "NOT_CALLED";
+
+  const blobServer = await startMockHttpServer((req, res) => {
+    blobAuthHeader = req.headers.authorization;
+    res.writeHead(403, { "Content-Type": "text/plain" });
+    res.end("productionresultssa0.blob.core.windows.net is not in the automation's network");
+  });
+
+  const apiServer = await startMockHttpServer((req, res) => {
+    if (req.url.startsWith("/repos/acme/app/commits/abcdef1234567890abcdef1234567890abcdef12/check-runs")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          check_runs: [
+            {
+              id: 9002,
+              name: "PostgreSQL e2e tests",
+              status: "completed",
+              conclusion: "failure",
+              html_url: "https://github.com/acme/app/actions/runs/2/job/9002",
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/repos/acme/app/actions/jobs/9002") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: 9002,
+          steps: [{ number: 4, name: "Run PostgreSQL, CLI, and RPC e2e tests", status: "completed", conclusion: "failure" }],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/repos/acme/app/check-runs/9002/annotations?per_page=30") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify([
+          {
+            path: ".github",
+            start_line: 1,
+            annotation_level: "failure",
+            title: "gitslice.io/gitslice/tests/cli TestSubmitGate",
+            message: "submit_test.go:88: expected blocked submit",
+          },
+        ]),
+      );
+      return;
+    }
+    if (req.url === "/repos/acme/app/actions/jobs/9002/logs") {
+      res.writeHead(302, {
+        Location: `${blobServer.baseUrl}/logs/job-9002.txt?sv=2026-01-01&sig=${sasSecret}`,
+      });
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    const { binDir, gsAutoLog, eventFile } = setupGithubActionsFixture(dir);
+    const res = await runBashAsync(ghActionsScriptPath, {
+      cwd: dir,
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITSLICE_EVENT_FILE: eventFile,
+        GITHUB_API_URL: apiServer.baseUrl,
+        GITHUB_TOKEN: token,
+        INPUT_POLL_INTERVAL_SECONDS: "1",
+        INPUT_STARTUP_TIMEOUT_SECONDS: "5",
+        INPUT_TIMEOUT_SECONDS: "15",
+      },
+    });
+
+    assert.equal(res.status, 1);
+    assert.equal(blobAuthHeader, undefined);
+    // Failed steps and annotations must still be printed cleanly.
+    assert.match(res.stderr, /#4 Run PostgreSQL, CLI, and RPC e2e tests \[failure\]/);
+    assert.match(res.stderr, /\[failure\] \(gitslice\.io\/gitslice\/tests\/cli TestSubmitGate\) submit_test\.go:88: expected blocked submit/);
+    // Diagnostic line should report the 403 block with sanitized URL (no query string).
+    assert.match(res.stderr, /Job log unavailable \(redirect to http:\/\/127\.0\.0\.1:\d+\/logs\/job-9002\.txt returned HTTP 403: productionresultssa0\.blob\.core\.windows\.net is not in the automation's network\)/);
+    assert.doesNotMatch(res.stderr + res.stdout, new RegExp(sasSecret));
+    assert.doesNotMatch(res.stderr + res.stdout, /sv=2026-01-01/);
+    assert.doesNotMatch(res.stderr + res.stdout, new RegExp(token));
+
+    const calls = readGsAutoCalls(gsAutoLog);
+    const updateCall = calls.find((c) => c[0] === "check" && c[1] === "update");
+    assert.ok(updateCall);
+    const summary = updateCall[updateCall.indexOf("--summary") + 1];
+    assert.match(summary, /Run PostgreSQL, CLI, and RPC e2e tests/);
+    assert.match(summary, /TestSubmitGate/);
+  } finally {
+    await apiServer.close();
+    await blobServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("github-actions-ci.sh caps large job logs (>512 KiB) and redacts secrets across outputs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-ghci-large-"));
+  const token = "ghp_very+special.secret*token$99";
+
+  // Build a >600 KiB log with an early failure marker and lots of filler lines.
+  const logLines = [];
+  for (let i = 1; i <= 120; i++) {
+    logLines.push(`2026-12-05T05:10:00.0000000Z setup line ${i} padding ${"x".repeat(60)}`);
+  }
+  logLines.push("2026-12-05T05:10:01.0000000Z --- FAIL: TestEarlyRootCause (0.01s)");
+  logLines.push(`2026-12-05T05:10:01.0000001Z     early_test.go:19: auth=${token} failed`);
+  for (let i = 1; i <= 8500; i++) {
+    logLines.push(`2026-12-05T05:10:02.0000000Z verbose filler line ${i} ${"y".repeat(60)}`);
+  }
+  const bigLog = logLines.join("\n") + "\n";
+  assert.ok(Buffer.byteLength(bigLog, "utf8") > 524288, "fixture log should exceed 512 KiB");
+
+  const apiServer = await startMockHttpServer((req, res) => {
+    if (req.url.startsWith("/repos/acme/app/commits/abcdef1234567890abcdef1234567890abcdef12/check-runs")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          check_runs: [
+            {
+              id: 9003,
+              name: "Go tests and build",
+              status: "completed",
+              conclusion: "timed_out",
+              html_url: `https://github.com/acme/app/actions/runs/3/job/9003?secret=${token}`,
+              output: { title: `Timeout ${token}`, summary: `Leak check ${token}` },
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    if (req.url === "/repos/acme/app/actions/jobs/9003") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: 9003, steps: [{ number: 5, name: "Run unit tests", conclusion: "timed_out" }] }));
+      return;
+    }
+    if (req.url === "/repos/acme/app/check-runs/9003/annotations?per_page=30") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify([]));
+      return;
+    }
+    if (req.url === "/repos/acme/app/actions/jobs/9003/logs") {
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end(bigLog);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  try {
+    const { binDir, gsAutoLog, eventFile } = setupGithubActionsFixture(dir);
+    const res = await runBashAsync(ghActionsScriptPath, {
+      cwd: dir,
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITSLICE_EVENT_FILE: eventFile,
+        GITHUB_API_URL: apiServer.baseUrl,
+        GITHUB_TOKEN: token,
+        INPUT_POLL_INTERVAL_SECONDS: "1",
+        INPUT_STARTUP_TIMEOUT_SECONDS: "5",
+        INPUT_TIMEOUT_SECONDS: "15",
+      },
+    });
+
+    assert.equal(res.status, 1);
+    assert.match(res.stderr, /Failure log excerpt \(download capped at 524288 bytes\):/);
+    assert.match(res.stderr, /--- FAIL: TestEarlyRootCause \(0\.01s\)/);
+    assert.match(res.stderr, /early_test\.go:19: auth=\*\*\* failed/);
+    assert.match(res.stderr, /lines omitted/);
+
+    // Total emitted stderr lines should stay compact (well under 200 lines).
+    const stderrLines = res.stderr.split("\n").length;
+    assert.ok(stderrLines < 200, `expected bounded stderr lines, got ${stderrLines}`);
+
+    // Token with regex metacharacters must be completely redacted everywhere.
+    const gsAutoRaw = readFileSync(gsAutoLog, "utf8");
+    const combined = res.stdout + "\n" + res.stderr + "\n" + gsAutoRaw;
+    assert.ok(!combined.includes(token), "GITHUB_TOKEN must never appear in output or gs-auto args");
+
+    // Check summary must stay bounded (<= 800 chars) and include the log snippet fallback.
+    const calls = readGsAutoCalls(gsAutoLog);
+    const updateCall = calls.find((c) => c[0] === "check" && c[1] === "update");
+    assert.ok(updateCall);
+    const summary = updateCall[updateCall.indexOf("--summary") + 1];
+    assert.ok(summary.length <= 800, `summary too long: ${summary.length}`);
+    assert.match(summary, /TestEarlyRootCause/);
+  } finally {
+    await apiServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
