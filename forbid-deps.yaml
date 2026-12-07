@@ -1,0 +1,46 @@
+# Official first-party reusable template: /gitslice/automations/forbid-deps@v2.0.0
+# Enforce directory and package dependency boundaries on changed files across
+# Go, TypeScript/JavaScript, Python, Rust, and module manifests in a fast V8 Worker.
+version: 1
+description: Enforce directory and package dependency boundaries on changed files across Go, TypeScript/JavaScript, Python, Rust, and manifests
+inputs:
+  forbid:
+    type: string
+    description: Newline- or comma-separated list of forbidden target directories (e.g. /acme/server, ../server) or import/package prefixes (e.g. gitslice.io/gitslice/server)
+    default: ""
+  from:
+    type: string
+    description: Optional newline- or comma-separated source path globs limiting which changed files are checked (defaults to all supported files under the automation folder)
+    default: ""
+  allow:
+    type: string
+    description: Optional newline- or comma-separated source file globs or exact import/directory prefixes exempted from violations
+    default: ""
+  rules_json:
+    type: string
+    description: Optional JSON array of boundary rule objects [{ name?, from?, forbid, allow?, reason? }] for enforcing multiple architectural rules in one run
+    default: ""
+  include_tests:
+    type: boolean
+    description: Check test files (*_test.go, *.test.*, *.spec.*, test_*.py, **/tests/**) in addition to production files
+    default: true
+  severity:
+    type: choice
+    description: Fail the check/run on violations (error) or pass with warning annotations (warn)
+    options: [error, warn]
+    default: error
+  check_name:
+    type: string
+    description: Optional check name (must be listed in the automation's checks:) to report inline line annotations via gs.checks on changeset events
+    default: ""
+  reason:
+    type: string
+    description: Optional human-readable rationale included in violation messages and annotations
+    default: ""
+  max_files:
+    type: number
+    description: Maximum number of changed files to read per Worker run (capped at 45 to stay within the 50-subrequest Worker budget)
+    default: 40
+timeout: 1m
+action:
+  worker: workers/forbid-deps.js

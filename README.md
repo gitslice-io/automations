@@ -20,6 +20,7 @@ Each template lives as a standalone `<name>.yaml` file directly in
 | **Linear Issue Sync** | `/gitslice/automations/linear-sync@v2.0.0` | `LINEAR_API_KEY` | `api.linear.app` | `issue_keys`, `issue_urls`, `synced_count` |
 | **Vercel Deploy** | `/gitslice/automations/vercel-deploy@v2.0.0` | `VERCEL_DEPLOY_HOOK_PATH` | `api.vercel.com` | `job_id`, `job_state` |
 | **Cloudflare Deploy** | `/gitslice/automations/cloudflare-deploy@v2.0.0` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com`, `registry.npmjs.org` | `version_id`, `deployment_url` |
+| **Forbid Dependencies** | `/gitslice/automations/forbid-deps` | _(none)_ | _(none)_ | `violations_count`, `checked_files`, `skipped_files`, `truncated`, `status` |
 
 Inspect any template's full input schema, secrets, network hosts, and available
 tags from the CLI:
@@ -175,9 +176,38 @@ automations:
         healthcheck_url: https://api.acme.com/healthz
 ```
 
+### 8. Forbid Dependencies (`forbid-deps`)
+
+Enforce directory and package dependency boundaries on changed files across Go,
+TypeScript/JavaScript, Python, Rust, and module manifests (`go.mod`,
+`package.json`, `Cargo.toml`, `pyproject.toml`) inside a fast zero-container
+Worker with inline line annotations:
+
+```yaml
+# /acme/.gitslice/automations.yaml
+version: 1
+automations:
+  forbid-server-from-cli:
+    on: [changeset.created, changeset.updated]
+    paths: ["cli/**", "client/**"]
+    checks: [forbid-deps]
+    action:
+      uses: /gitslice/automations/forbid-deps
+      with:
+        from: "cli/**, client/**"
+        forbid: |
+          /acme/server
+          github.com/acme/repo/server
+        allow: "**/testdata/**"
+        check_name: forbid-deps
+        reason: "CLI and client packages must remain decoupled from server internals"
+```
+
+Pass `rules_json` to enforce multiple architectural boundaries in a single run.
+
 ## Running Tests & Validation Locally
 
 ```bash
-node --test test/automations.test.mjs
+node --test test/*.test.mjs
 gs validate --kind template .
 ```
