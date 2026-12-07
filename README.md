@@ -181,7 +181,10 @@ automations:
 Enforce directory and package dependency boundaries on changed files across Go,
 TypeScript/JavaScript, Python, Rust, and module manifests (`go.mod`,
 `package.json`, `Cargo.toml`, `pyproject.toml`) inside a fast zero-container
-Worker with inline line annotations:
+Worker with inline line annotations. Canonical repo directories in `forbid`
+automatically resolve Go module paths, npm package names, and Cargo crate names
+from their nearest enclosing manifest (including subdirectories such as
+`/acme/server/postgres`):
 
 ```yaml
 # /acme/.gitslice/automations.yaml
@@ -197,7 +200,7 @@ automations:
         from: "cli/**, client/**"
         forbid: |
           /acme/server
-          github.com/acme/repo/server
+          /acme/vfs
         allow: "**/testdata/**"
         check_name: forbid-deps
         reason: "CLI and client packages must remain decoupled from server internals"

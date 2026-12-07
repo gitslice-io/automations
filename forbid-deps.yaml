@@ -6,7 +6,7 @@ description: Enforce directory and package dependency boundaries on changed file
 inputs:
   forbid:
     type: string
-    description: Newline- or comma-separated list of forbidden target directories (e.g. /acme/server, ../server) or import/package prefixes (e.g. gitslice.io/gitslice/server)
+    description: Newline- or comma-separated list of canonical repo directories (e.g. /acme/server, /acme/server/postgres) or external package prefixes (e.g. github.com/jackc/pgx). Repo directories automatically resolve Go module, npm package, and Cargo crate names from their nearest manifest.
     default: ""
   from:
     type: string
@@ -39,8 +39,8 @@ inputs:
     default: ""
   max_files:
     type: number
-    description: Maximum number of changed files to read per Worker run (capped at 45 to stay within the 50-subrequest Worker budget)
-    default: 40
+    description: Maximum number of changed files to read per Worker run (shares the 44-read Worker subrequest budget with manifest resolution)
+    default: 36
 timeout: 1m
 action:
   worker: workers/forbid-deps.js

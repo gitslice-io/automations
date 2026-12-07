@@ -7,8 +7,9 @@
 // annotations or gs.fail.
 
 const MAX_ANNOTATIONS = 200;
-const MAX_SAFE_FILE_READS = 45;
-const DEFAULT_MAX_FILES = 40;
+const MAX_SAFE_SUBREQUESTS = 44;
+const DEFAULT_MAX_FILES = 36;
+const MAX_MANIFEST_ANCESTORS = 6;
 
 const SUPPORTED_EXTS = new Set([
   ".go",
@@ -657,15 +658,166 @@ export function extractDependencies(filePath, content) {
   return [];
 }
 
+function isDirectoryTarget(target) {
+  const t = String(target ?? "").trim();
+  if (!t || /[*?{[\]]/.test(t)) return false;
+  return t.startsWith("/") || t.startsWith("./") || t.startsWith("../");
+}
+
+function normalizeDirectoryTarget(target, baseFolder) {
+  const t = String(target ?? "").trim();
+  if (t.startsWith("/")) return cleanPath(t);
+  return cleanPath((baseFolder ? cleanPath(baseFolder) : "") + "/" + t);
+}
+
+export function parseGoModuleName(content) {
+  for (const line of String(content ?? "").split(/\r?\n/)) {
+    const clean = line.replace(/\/\/.*$/, "").trim();
+    const m = /^module\s+("([^"]+)"|([^\s]+))/.exec(clean);
+    if (m) return (m[2] || m[3] || "").trim();
+  }
+  return "";
+}
+
+export function parsePackageJsonName(content) {
+  try {
+    const parsed = JSON.parse(String(content ?? ""));
+    return typeof parsed?.name === "string" ? parsed.name.trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+export function parseCargoCrateName(content) {
+  let inPackage = false;
+  for (const line of String(content ?? "").split(/\r?\n/)) {
+    const clean = line.replace(/#.*$/, "").trim();
+    if (!clean) continue;
+    if (clean.startsWith("[")) {
+      inPackage = clean === "[package]";
+      continue;
+    }
+    if (!inPackage) continue;
+    const m = /^name\s*=\s*["']([^"']+)["']/.exec(clean);
+    if (m) return m[1].trim();
+  }
+  return "";
+}
+
+function manifestKindsForFiles(filePaths) {
+  const kinds = new Set();
+  for (const p of filePaths) {
+    const base = basename(p);
+    const ext = extname(p);
+    if (base === "go.mod" || ext === ".go") kinds.add("go");
+    if (base === "package.json" || [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"].includes(ext)) {
+      kinds.add("js");
+    }
+    if (base === "Cargo.toml" || ext === ".rs") kinds.add("rust");
+  }
+  return kinds;
+}
+
+// Walks from targetDir up toward its account root (at most MAX_MANIFEST_ANCESTORS
+// levels) to auto-discover Go module paths, npm package names, or Cargo crate
+// names for directory-based forbid/allow targets. Every probed manifest path is
+// memoized so shared ancestors are read at most once per Worker run.
+export async function resolveDirectoryTargets(rules, candidateFiles, gs, budget) {
+  if (!gs?.files || typeof gs.files.read !== "function") return rules;
+  const activeKinds = manifestKindsForFiles(candidateFiles);
+  if (activeKinds.size === 0) return rules;
+
+  const manifestCache = new Map();
+  const readManifest = async (manifestPath) => {
+    if (manifestCache.has(manifestPath)) return manifestCache.get(manifestPath);
+    if (budget.remaining <= 0) {
+      manifestCache.set(manifestPath, null);
+      return null;
+    }
+    budget.remaining--;
+    const content = await gs.files.read(manifestPath, { at: "event" });
+    const value = typeof content === "string" ? content : null;
+    manifestCache.set(manifestPath, value);
+    return value;
+  };
+
+  const resolveDirToPrefixes = async (dirPath) => {
+    const derived = new Set();
+    const cleanDir = cleanPath(dirPath).replace(/\/+$/, "");
+    const segs = cleanDir.split("/").filter(Boolean);
+    if (segs.length < 2) return []; // never walk above /<account>/<dir>
+
+    const probeKind = async (filename, parser, includeUnderscoreAlias = false) => {
+      for (let depth = 0; depth < MAX_MANIFEST_ANCESTORS && segs.length - depth >= 2; depth++) {
+        const ancestor = "/" + segs.slice(0, segs.length - depth).join("/");
+        const content = await readManifest(ancestor + "/" + filename);
+        if (content === null) continue;
+        const pkgName = parser(content);
+        if (!pkgName) return;
+        const suffix = depth > 0 ? segs.slice(segs.length - depth).join("/") : "";
+        const full = suffix ? `${pkgName}/${suffix}` : pkgName;
+        derived.add(full);
+        if (includeUnderscoreAlias && pkgName.includes("-")) {
+          const under = pkgName.replace(/-/g, "_");
+          derived.add(suffix ? `${under}/${suffix}` : under);
+        }
+        return; // stop at nearest enclosing manifest of this kind
+      }
+    };
+
+    if (activeKinds.has("go")) {
+      await probeKind("go.mod", parseGoModuleName);
+    }
+    if (activeKinds.has("js")) {
+      await probeKind("package.json", parsePackageJsonName);
+    }
+    if (activeKinds.has("rust")) {
+      await probeKind("Cargo.toml", parseCargoCrateName, true);
+    }
+    return [...derived];
+  };
+
+  const dirCache = new Map();
+  const expandTargets = async (list, baseFolder) => {
+    const out = [...list];
+    const seen = new Set(out);
+    for (const entry of list) {
+      if (!isDirectoryTarget(entry)) continue;
+      const normDir = normalizeDirectoryTarget(entry, baseFolder);
+      let prefixes = dirCache.get(normDir);
+      if (!prefixes) {
+        prefixes = await resolveDirToPrefixes(normDir);
+        dirCache.set(normDir, prefixes);
+      }
+      for (const pref of prefixes) {
+        if (!seen.has(pref)) {
+          seen.add(pref);
+          out.push(pref);
+        }
+      }
+    }
+    return out;
+  };
+
+  const resolvedRules = [];
+  for (const rule of rules) {
+    const applies = candidateFiles.some((f) => ruleAppliesToFile(rule, f));
+    if (!applies) {
+      resolvedRules.push(rule);
+      continue;
+    }
+    const forbid = await expandTargets(rule.forbid, rule.baseFolder);
+    const allow = await expandTargets(rule.allow, rule.baseFolder);
+    resolvedRules.push({ ...rule, forbid, allow });
+  }
+  return resolvedRules;
+}
+
 function matchesTarget(dep, rawTarget, baseFolder) {
   const target = String(rawTarget ?? "").trim();
   if (!target) return false;
-  const isPathTarget = target.startsWith("/") || target.startsWith("./") || target.startsWith("../");
-  const normDir = isPathTarget
-    ? target.startsWith("/")
-      ? cleanPath(target)
-      : cleanPath((baseFolder ? cleanPath(baseFolder) : "") + "/" + target)
-    : "";
+  const isPathTarget = isDirectoryTarget(target);
+  const normDir = isPathTarget ? normalizeDirectoryTarget(target, baseFolder) : "";
 
   if (dep.resolvedPath && normDir && pathHasPrefix(dep.resolvedPath, normDir)) {
     return true;
@@ -796,7 +948,7 @@ export default {
     const checkName = String(inputs.check_name ?? "").trim();
     const requestedMax = Number(inputs.max_files ?? DEFAULT_MAX_FILES);
     const maxFiles = Number.isFinite(requestedMax) && requestedMax > 0
-      ? Math.min(Math.floor(requestedMax), MAX_SAFE_FILE_READS)
+      ? Math.min(Math.floor(requestedMax), MAX_SAFE_SUBREQUESTS)
       : DEFAULT_MAX_FILES;
 
     const changedPaths = await collectChangedPaths(event, gs);
@@ -806,7 +958,11 @@ export default {
       return rules.some((r) => ruleAppliesToFile(r, p));
     });
 
-    const toCheck = candidates.slice(0, maxFiles);
+    const budget = { remaining: MAX_SAFE_SUBREQUESTS };
+    const resolvedRules = await resolveDirectoryTargets(rules, candidates, gs, budget);
+
+    const fileLimit = Math.min(maxFiles, Math.max(0, budget.remaining));
+    const toCheck = candidates.slice(0, fileLimit);
     const skippedFiles = Math.max(0, candidates.length - toCheck.length);
     const truncated = skippedFiles > 0;
 
@@ -816,7 +972,7 @@ export default {
       const content = await gs.files.read(filePath, { at: "event" });
       if (content === null || content === undefined) continue;
       checkedFiles++;
-      const found = evaluateFileDependencies(filePath, content, rules);
+      const found = evaluateFileDependencies(filePath, content, resolvedRules);
       violations.push(...found);
     }
 

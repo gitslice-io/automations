@@ -5,19 +5,23 @@ import forbidDeps, {
   extractDependencies,
   evaluateFileDependencies,
   matchGlob,
+  parseCargoCrateName,
+  parseGoModuleName,
+  parsePackageJsonName,
   parseRules,
+  resolveDirectoryTargets,
 } from "../workers/forbid-deps.js";
 
 function makeMockGs({ files = {}, changeset = null } = {}) {
   const outputs = {};
   const checks = [];
   const failures = [];
-  let readCount = 0;
+  const readPaths = [];
 
   return {
     files: {
       async read(path) {
-        readCount++;
+        readPaths.push(path);
         return Object.prototype.hasOwnProperty.call(files, path) ? files[path] : null;
       },
     },
@@ -42,7 +46,8 @@ function makeMockGs({ files = {}, changeset = null } = {}) {
     _outputs: outputs,
     _checks: checks,
     _failures: failures,
-    _readCount: () => readCount,
+    _readCount: () => readPaths.length,
+    _readPaths: readPaths,
   };
 }
 
@@ -310,4 +315,170 @@ test("onEvent calls gs.fail on push violations without check_name and respects s
   assert.equal(warnGs._outputs.status, "warned");
   assert.equal(warnGs._outputs.violations_count, "2");
   assert.equal(warnGs._failures.length, 0);
+});
+
+test("manifest parsers extract Go module, npm package, and Cargo crate names", () => {
+  assert.equal(
+    parseGoModuleName(`// comment\nmodule gitslice.io/gitslice/server // trailing\n\ngo 1.24\n`),
+    "gitslice.io/gitslice/server",
+  );
+  assert.equal(
+    parseGoModuleName(`module "example.com/quoted/mod"\n`),
+    "example.com/quoted/mod",
+  );
+  assert.equal(parsePackageJsonName(`{"name": "@acme/internal-sdk", "version": "1.0.0"}`), "@acme/internal-sdk");
+  assert.equal(parsePackageJsonName(`not json`), "");
+  assert.equal(
+    parseCargoCrateName(`[workspace]\nmembers = ["a"]\n\n[package]\nname = "server-core" # crate\nversion = "0.1.0"\n`),
+    "server-core",
+  );
+});
+
+test("onEvent auto-resolves Go module roots, subdirectories, and allow directories from canonical paths", async () => {
+  const event = {
+    event: "changeset.updated",
+    folder: "/gitslice/src",
+    changeset: { id: "cs_go" },
+    inputs: {
+      rules_json: JSON.stringify([
+        {
+          name: "cli-no-server-or-vfs",
+          from: ["cli/**"],
+          forbid: ["/gitslice/src/server", "/gitslice/src/vfs"],
+          allow: ["/gitslice/src/server/authctx", "/gitslice/src/cli/testdata/**"],
+          reason: "CLI must stay decoupled from server and vfs",
+        },
+        {
+          name: "service-no-postgres",
+          from: ["server/service/**"],
+          forbid: ["/gitslice/src/server/postgres"],
+          reason: "Services must use storage interfaces",
+        },
+      ]),
+      check_name: "dependency-boundaries",
+    },
+  };
+
+  const gs = makeMockGs({
+    changeset: {
+      id: "cs_go",
+      currentPatchsetId: "ps_1",
+      patchsets: [
+        {
+          id: "ps_1",
+          fileEdits: [
+            { path: "/gitslice/src/cli/cmd.go", op: "upsert" },
+            { path: "/gitslice/src/server/service/svc.go", op: "upsert" },
+          ],
+        },
+      ],
+    },
+    files: {
+      "/gitslice/src/server/go.mod": "module gitslice.io/gitslice/server\n\ngo 1.24\n",
+      "/gitslice/src/vfs/go.mod": "module gitslice.io/gitslice/vfs\n\ngo 1.24\n",
+      "/gitslice/src/cli/cmd.go": [
+        "package cli",
+        'import "gitslice.io/gitslice/server/authctx"',
+        'import "gitslice.io/gitslice/server/service"',
+        'import "gitslice.io/gitslice/vfs/blame"',
+      ].join("\n"),
+      "/gitslice/src/server/service/svc.go": [
+        "package service",
+        'import "gitslice.io/gitslice/server/postgres"',
+        'import "gitslice.io/gitslice/server/storage"',
+      ].join("\n"),
+    },
+  });
+
+  await forbidDeps.onEvent(event, gs);
+
+  assert.equal(gs._outputs.status, "failed");
+  assert.equal(gs._outputs.violations_count, "3");
+  assert.equal(gs._checks.length, 1);
+  const anns = gs._checks[0].annotations;
+  assert.equal(anns.length, 3);
+  // authctx is allowed via auto-resolved allow directory; service and vfs/blame are flagged.
+  assert.equal(anns[0].path, "/gitslice/src/cli/cmd.go");
+  assert.equal(anns[0].startLine, 3);
+  assert.match(anns[0].message, /gitslice\.io\/gitslice\/server\/service/);
+  assert.equal(anns[1].path, "/gitslice/src/cli/cmd.go");
+  assert.equal(anns[1].startLine, 4);
+  assert.match(anns[1].message, /gitslice\.io\/gitslice\/vfs\/blame/);
+  // server/postgres walked up to /gitslice/src/server/go.mod and derived gitslice.io/gitslice/server/postgres.
+  assert.equal(anns[2].path, "/gitslice/src/server/service/svc.go");
+  assert.equal(anns[2].startLine, 2);
+  assert.match(anns[2].message, /gitslice\.io\/gitslice\/server\/postgres/);
+  // /gitslice/src/server/go.mod should only have been read once across all targets (memoized).
+  const serverGoModReads = gs._readPaths.filter((p) => p === "/gitslice/src/server/go.mod");
+  assert.equal(serverGoModReads.length, 1);
+  // Wildcard allow glob must never be probed as a manifest directory.
+  assert.ok(!gs._readPaths.some((p) => p.includes("*")));
+});
+
+test("onEvent auto-resolves npm package.json and Rust Cargo.toml crate names from directory targets", async () => {
+  const jsEvent = {
+    event: "push",
+    folder: "/acme",
+    commit: { changed_paths: ["/acme/web/src/app.ts"] },
+    inputs: {
+      from: "web/**",
+      forbid: "/acme/internal-sdk",
+    },
+  };
+  const jsGs = makeMockGs({
+    files: {
+      "/acme/internal-sdk/package.json": JSON.stringify({ name: "@acme/internal-sdk" }),
+      "/acme/web/src/app.ts": `import { secret } from "@acme/internal-sdk/keys";\n`,
+    },
+  });
+  await forbidDeps.onEvent(jsEvent, jsGs);
+  assert.equal(jsGs._outputs.status, "failed");
+  assert.equal(jsGs._outputs.violations_count, "1");
+  // Should only probe package.json (not go.mod or Cargo.toml) since only .ts files changed.
+  assert.deepEqual(jsGs._readPaths, ["/acme/internal-sdk/package.json", "/acme/web/src/app.ts"]);
+
+  const rustEvent = {
+    event: "push",
+    folder: "/acme",
+    commit: { changed_paths: ["/acme/cli/src/main.rs"] },
+    inputs: {
+      from: "cli/**",
+      forbid: "/acme/server-core",
+    },
+  };
+  const rustGs = makeMockGs({
+    files: {
+      "/acme/server-core/Cargo.toml": `[package]\nname = "server-core"\nversion = "0.1.0"\n`,
+      "/acme/cli/src/main.rs": `use server_core::db::Pool;\n`,
+    },
+  });
+  await forbidDeps.onEvent(rustEvent, rustGs);
+  assert.equal(rustGs._outputs.status, "failed");
+  assert.equal(rustGs._outputs.violations_count, "1");
+  assert.deepEqual(rustGs._readPaths, ["/acme/server-core/Cargo.toml", "/acme/cli/src/main.rs"]);
+});
+
+test("resolveDirectoryTargets respects shared subrequest budget and skips unmatched rules", async () => {
+  const rules = parseRules(
+    {
+      rules_json: JSON.stringify([
+        { name: "matched", from: "cli/**", forbid: ["/gitslice/src/server/postgres"] },
+        { name: "unmatched", from: "web/**", forbid: ["/gitslice/src/billing/core"] },
+      ]),
+    },
+    "/gitslice/src",
+  );
+  const gs = makeMockGs({
+    files: {
+      "/gitslice/src/server/go.mod": "module gitslice.io/gitslice/server\n",
+    },
+  });
+  const budget = { remaining: 2 };
+  const resolved = await resolveDirectoryTargets(rules, ["/gitslice/src/cli/main.go"], gs, budget);
+
+  assert.equal(budget.remaining, 0);
+  assert.deepEqual(gs._readPaths, ["/gitslice/src/server/postgres/go.mod", "/gitslice/src/server/go.mod"]);
+  assert.deepEqual(resolved[0].forbid, ["/gitslice/src/server/postgres", "gitslice.io/gitslice/server/postgres"]);
+  // Unmatched rule should not have been probed at all.
+  assert.deepEqual(resolved[1].forbid, ["/gitslice/src/billing/core"]);
 });
