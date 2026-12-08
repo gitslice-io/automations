@@ -1,0 +1,379 @@
+#!/usr/bin/env bash
+# First-party reusable automation: /gitslice/automations/codeintel-scip
+# (also shared by /gitslice/automations/codeintel-scip-ts)
+#
+# Generates a Sourcegraph SCIP code intelligence index (Go, TypeScript/JS,
+# Python, Rust, or custom command) and uploads it to Gitslice CodeIntelService
+# with ZERO user-configured API tokens or folder secrets via the automatic
+# per-run automation bridge (GITSLICE_BRIDGE_URL / gs-auto).
+#
+# When invoked outside a Gitslice automation run (no bridge / gs-auto present),
+# falls back to `gs codeintel upload` using GS_CODEINTEL_TOKEN (exiting 0
+# gracefully if unset, never printing the secret).
+set -euo pipefail
+
+INDEXER="${INPUT_INDEXER:-go}"
+SLICE="${INPUT_SLICE:-}"
+WORKDIR="${INPUT_WORKDIR:-.}"
+PATH_PREFIX="${INPUT_PATH_PREFIX:-}"
+SCIP_ARGS="${INPUT_SCIP_ARGS:-}"
+CUSTOM_CMD="${INPUT_COMMAND:-}"
+INSTALL_CMD="${INPUT_INSTALL_COMMAND:-}"
+SCIP_FILE="${INPUT_SCIP_FILE:-index.scip}"
+INDEXER_VERSION="${INPUT_INDEXER_VERSION:-latest}"
+SERVER_ADDR="${INPUT_SERVER_ADDR:-api.gitslice.io:443}"
+GS_BIN_INPUT="${INPUT_GS_BIN:-}"
+
+case "$INDEXER" in
+  go|typescript|python|rust|custom) ;;
+  *)
+    echo "unsupported indexer: $INDEXER (expected go, typescript, python, rust, or custom)" >&2
+    exit 2
+    ;;
+esac
+
+if [ -n "$SLICE" ] && [[ ! "$SLICE" =~ ^[A-Za-z0-9_-]+[/:][A-Za-z0-9_-]+$ ]]; then
+  echo "invalid slice reference: $SLICE (expected account/slice or account:slice)" >&2
+  exit 2
+fi
+
+if [[ "$WORKDIR" = /* || "$WORKDIR" == *".."* ]]; then
+  echo "workdir must be a relative path inside the checked-out folder (got: $WORKDIR)" >&2
+  exit 2
+fi
+if [ ! -d "$WORKDIR" ]; then
+  echo "workdir does not exist in checkout: $WORKDIR" >&2
+  exit 2
+fi
+
+if [[ "$PATH_PREFIX" == *".."* ]]; then
+  echo "path_prefix must not contain .. (got: $PATH_PREFIX)" >&2
+  exit 2
+fi
+
+if [[ "$SCIP_FILE" = /* || "$SCIP_FILE" == *".."* || -z "$SCIP_FILE" ]]; then
+  echo "scip_file must be a non-empty relative path (got: $SCIP_FILE)" >&2
+  exit 2
+fi
+
+if [[ ! "$INDEXER_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]]; then
+  echo "invalid indexer_version: $INDEXER_VERSION" >&2
+  exit 2
+fi
+
+if [ "$INDEXER" = "custom" ] && [ -z "$CUSTOM_CMD" ]; then
+  echo "command input is required when indexer is 'custom'" >&2
+  exit 2
+fi
+
+# Determine upload transport early so we can gracefully skip outside Gitslice
+# when neither the run bridge nor GS_CODEINTEL_TOKEN is configured.
+BRIDGE_URL="${GITSLICE_BRIDGE_URL:-}"
+BRIDGE_URL="${BRIDGE_URL%/}"
+HAS_GS_AUTO=0
+if command -v gs-auto >/dev/null 2>&1; then
+  HAS_GS_AUTO=1
+fi
+FALLBACK_TOKEN="${GS_CODEINTEL_TOKEN:-${GS_TOKEN:-}}"
+
+if [ -z "$BRIDGE_URL" ] && [ "$HAS_GS_AUTO" -eq 0 ] && [ -z "$FALLBACK_TOKEN" ]; then
+  echo "not inside a Gitslice automation run and GS_CODEINTEL_TOKEN is not set; skipping SCIP upload"
+  exit 0
+fi
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+mkdir -p "$TMP_DIR/bin"
+
+set_output() {
+  local key="$1" val="$2"
+  if [ "$HAS_GS_AUTO" -eq 1 ] && [ -n "$val" ]; then
+    gs-auto set-output "$key" "$val" >/dev/null 2>&1 || true
+  fi
+}
+
+url_encode() {
+  local raw="$1"
+  if command -v jq >/dev/null 2>&1; then
+    printf '%s' "$raw" | jq -sRr @uri
+  else
+    printf '%s' "$raw"
+  fi
+}
+
+# Parse optional extra SCIP indexer arguments without eval.
+EXTRA_ARGS=()
+if [ -n "$SCIP_ARGS" ]; then
+  read -r -a EXTRA_ARGS <<< "$SCIP_ARGS"
+fi
+
+# Resolve absolute destination path for the generated SCIP index.
+WORK_ABS="$(cd "$WORKDIR" && pwd)"
+SCIP_OUT="$TMP_DIR/index.scip"
+if [ "$INDEXER" = "custom" ]; then
+  SCIP_OUT="$WORK_ABS/$SCIP_FILE"
+fi
+
+cd "$WORK_ABS"
+
+if [ -n "$INSTALL_CMD" ] && [ "$INSTALL_CMD" != "none" ]; then
+  echo "+ $INSTALL_CMD"
+  bash -euo pipefail -c "$INSTALL_CMD"
+fi
+
+RESOLVED_INDEXER_NAME=""
+case "$INDEXER" in
+  go)
+    if ! command -v go >/dev/null 2>&1; then
+      echo "go toolchain not found in PATH (use /gitslice/automations/codeintel-scip with runtime: go)" >&2
+      exit 1
+    fi
+    RESOLVED_INDEXER_NAME="scip-go"
+    echo "== installing github.com/sourcegraph/scip-go/cmd/scip-go@${INDEXER_VERSION}"
+    GOBIN="$TMP_DIR/bin" go install "github.com/sourcegraph/scip-go/cmd/scip-go@${INDEXER_VERSION}"
+    echo "== indexing Go code with scip-go"
+    "$TMP_DIR/bin/scip-go" --output "$SCIP_OUT" "${EXTRA_ARGS[@]}"
+    ;;
+
+  typescript)
+    if ! command -v npx >/dev/null 2>&1; then
+      echo "npx/node not found in PATH (use /gitslice/automations/codeintel-scip-ts with runtime: node)" >&2
+      exit 1
+    fi
+    RESOLVED_INDEXER_NAME="scip-typescript"
+    TS_ARGS=(index --output "$SCIP_OUT")
+    if [ ! -f tsconfig.json ] && [ ! -f jsconfig.json ]; then
+      TS_ARGS+=(--infer-tsconfig)
+    fi
+    echo "== indexing TypeScript/JavaScript with @sourcegraph/scip-typescript@${INDEXER_VERSION}"
+    npx --yes "@sourcegraph/scip-typescript@${INDEXER_VERSION}" "${TS_ARGS[@]}" "${EXTRA_ARGS[@]}"
+    ;;
+
+  python)
+    if ! command -v npx >/dev/null 2>&1; then
+      echo "npx/node not found in PATH (required to run @sourcegraph/scip-python)" >&2
+      exit 1
+    fi
+    RESOLVED_INDEXER_NAME="scip-python"
+    PY_ARGS=(index --output "$SCIP_OUT")
+    echo "== indexing Python with @sourcegraph/scip-python@${INDEXER_VERSION}"
+    npx --yes "@sourcegraph/scip-python@${INDEXER_VERSION}" "${PY_ARGS[@]}" "${EXTRA_ARGS[@]}"
+    ;;
+
+  rust)
+    if ! command -v rust-analyzer >/dev/null 2>&1; then
+      echo "rust-analyzer not found in PATH (install rust-analyzer or run inside a Rust container)" >&2
+      exit 1
+    fi
+    RESOLVED_INDEXER_NAME="rust-analyzer"
+    echo "== indexing Rust with rust-analyzer scip"
+    rust-analyzer scip . --output "$SCIP_OUT" "${EXTRA_ARGS[@]}"
+    ;;
+
+  custom)
+    echo "+ $CUSTOM_CMD"
+    bash -euo pipefail -c "$CUSTOM_CMD"
+    if [ ! -f "$SCIP_OUT" ] && [ -f "$SCIP_FILE" ]; then
+      SCIP_OUT="$SCIP_FILE"
+    fi
+    ;;
+esac
+
+if [ ! -s "$SCIP_OUT" ]; then
+  echo "SCIP index file was not generated or is empty: $SCIP_OUT" >&2
+  exit 1
+fi
+
+# Always gzip before upload unless already gzip-compressed (magic bytes 1f 8b).
+UPLOAD_FILE="$TMP_DIR/codeintel-${INDEXER}.scip.gz"
+MAGIC="$(od -An -tx1 -N2 "$SCIP_OUT" 2>/dev/null | tr -d ' \n' || true)"
+if [ "$MAGIC" = "1f8b" ]; then
+  cp "$SCIP_OUT" "$UPLOAD_FILE"
+else
+  gzip -c "$SCIP_OUT" > "$UPLOAD_FILE"
+fi
+
+emit_index_outputs_from_json() {
+  local raw_json="$1"
+  if ! command -v jq >/dev/null 2>&1 || [ -z "$raw_json" ]; then
+    return 0
+  fi
+  local obj
+  obj="$(printf '%s' "$raw_json" | jq -c '.codeintel // .' 2>/dev/null || true)"
+  if [ -z "$obj" ] || [ "$obj" = "null" ]; then
+    return 0
+  fi
+  local id slice commit idx_name docs syms occs
+  id="$(printf '%s' "$obj" | jq -r '.id // empty' 2>/dev/null || true)"
+  slice="$(printf '%s' "$obj" | jq -r '.slice // empty' 2>/dev/null || true)"
+  commit="$(printf '%s' "$obj" | jq -r '.commit_id // empty' 2>/dev/null || true)"
+  idx_name="$(printf '%s' "$obj" | jq -r '.indexer_name // empty' 2>/dev/null || true)"
+  docs="$(printf '%s' "$obj" | jq -r 'if .document_count != null then (.document_count | tostring) else empty end' 2>/dev/null || true)"
+  syms="$(printf '%s' "$obj" | jq -r 'if .symbol_count != null then (.symbol_count | tostring) else empty end' 2>/dev/null || true)"
+  occs="$(printf '%s' "$obj" | jq -r 'if .occurrence_count != null then (.occurrence_count | tostring) else empty end' 2>/dev/null || true)"
+
+  set_output index_id "$id"
+  set_output slice "$slice"
+  set_output commit_id "$commit"
+  set_output indexer_name "$idx_name"
+  set_output document_count "$docs"
+  set_output symbol_count "$syms"
+  set_output occurrence_count "$occs"
+
+  if [ -n "$id" ]; then
+    echo "uploaded SCIP index ${id} for ${slice:-slice} @ ${commit:0:19} (${docs:-0} files, ${syms:-0} symbols, ${occs:-0} occurrences, indexer=${idx_name:-$INDEXER})"
+  fi
+}
+
+upload_via_bridge() {
+  local qs=""
+  add_q() {
+    local k="$1" v="$2"
+    [ -z "$v" ] && return 0
+    if [ -n "$qs" ]; then qs="${qs}&"; fi
+    qs="${qs}${k}=$(url_encode "$v")"
+  }
+  add_q "slice" "$SLICE"
+  add_q "path_prefix" "$PATH_PREFIX"
+  if [ "$INDEXER" = "custom" ] && [ -n "$RESOLVED_INDEXER_NAME" ]; then
+    add_q "indexer" "$RESOLVED_INDEXER_NAME"
+  fi
+  local suffix=""
+  [ -n "$qs" ] && suffix="?${qs}"
+
+  local body_file="$TMP_DIR/upload-resp.json"
+  local http_code=""
+
+  # 1. Prefer the dedicated run-scoped /codeintel bridge endpoint when available.
+  if [ -n "$BRIDGE_URL" ] && command -v curl >/dev/null 2>&1; then
+    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' \
+      -X POST \
+      -H "Content-Type: application/gzip" \
+      --data-binary "@$UPLOAD_FILE" \
+      "${BRIDGE_URL}/codeintel${suffix}" 2>/dev/null || echo "000")"
+    if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
+      emit_index_outputs_from_json "$(cat "$body_file")"
+      return 0
+    fi
+    if [ "$http_code" != "404" ] && [ "$http_code" != "000" ]; then
+      echo "run-scoped SCIP upload failed (HTTP ${http_code}): $(cat "$body_file")" >&2
+      return 1
+    fi
+  fi
+
+  # 2. Fall back to the built-in artifact bridge (works immediately on all
+  #    Cloudflare Containers and self-hosted runners without image rebuilds).
+  local art_name="codeintel-${INDEXER}.scip.gz"
+  if [ "$HAS_GS_AUTO" -eq 1 ]; then
+    local out
+    out="$(gs-auto artifact upload "$art_name" "$UPLOAD_FILE")"
+    emit_index_outputs_from_json "$out"
+    return 0
+  fi
+
+  if [ -n "$BRIDGE_URL" ] && command -v curl >/dev/null 2>&1; then
+    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' \
+      -X PUT \
+      -H "Content-Type: application/octet-stream" \
+      --data-binary "@$UPLOAD_FILE" \
+      "${BRIDGE_URL}/artifacts/${art_name}${suffix}")"
+    if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
+      emit_index_outputs_from_json "$(cat "$body_file")"
+      return 0
+    fi
+    echo "SCIP artifact upload failed (HTTP ${http_code}): $(cat "$body_file")" >&2
+    return 1
+  fi
+
+  return 1
+}
+
+resolve_gs_bin() {
+  if [ -n "$GS_BIN_INPUT" ]; then
+    echo "$GS_BIN_INPUT"
+    return 0
+  fi
+  if command -v gs >/dev/null 2>&1; then
+    command -v gs
+    return 0
+  fi
+  if [ -d "$WORK_ABS/cmd/gs" ] && command -v go >/dev/null 2>&1; then
+    go build -o "$TMP_DIR/bin/gs" ./cmd/gs
+    echo "$TMP_DIR/bin/gs"
+    return 0
+  fi
+  # Download latest gs CLI release binary cleanly into TMP_DIR.
+  local base_url="${GS_RELEASE_BASE_URL:-https://gitslice.io/releases}"
+  local raw_os raw_arch os arch tag archive dl
+  raw_os="$(uname -s)"
+  case "$raw_os" in
+    Linux)  os="linux" ;;
+    Darwin) os="darwin" ;;
+    *)
+      echo "unsupported OS for gs CLI download: $raw_os" >&2
+      return 1
+      ;;
+  esac
+  raw_arch="$(uname -m)"
+  case "$raw_arch" in
+    x86_64|amd64)  arch="amd64" ;;
+    aarch64|arm64) arch="arm64" ;;
+    *)
+      echo "unsupported architecture for gs CLI download: $raw_arch" >&2
+      return 1
+      ;;
+  esac
+  tag="$(curl -fsSL --retry 3 --retry-delay 2 "${base_url}/latest.json" | sed -nE 's/.*"tag"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p' | head -n 1)"
+  if [ -z "$tag" ]; then
+    echo "failed to resolve latest gs release tag from ${base_url}/latest.json" >&2
+    return 1
+  fi
+  archive="gs_${os}_${arch}.tar.gz"
+  dl="${base_url}/download/${tag}"
+  curl -fsSL --retry 3 --retry-delay 2 "${dl}/checksums.txt" -o "$TMP_DIR/checksums.txt"
+  curl -fsSL --retry 3 --retry-delay 2 "${dl}/${archive}" -o "$TMP_DIR/${archive}"
+  local want_sha got_sha
+  want_sha="$(awk -v name="$archive" '$2 == name || $2 == "*" name {print $1; exit}' "$TMP_DIR/checksums.txt")"
+  if command -v sha256sum >/dev/null 2>&1; then
+    got_sha="$(sha256sum "$TMP_DIR/${archive}" | awk '{print $1}')"
+  else
+    got_sha="$(shasum -a 256 "$TMP_DIR/${archive}" | awk '{print $1}')"
+  fi
+  if [ -z "$want_sha" ] || [ "$got_sha" != "$want_sha" ]; then
+    echo "checksum verification failed for ${archive}" >&2
+    return 1
+  fi
+  tar -xzf "$TMP_DIR/${archive}" -C "$TMP_DIR/bin"
+  if [ -x "$TMP_DIR/bin/gs" ]; then
+    echo "$TMP_DIR/bin/gs"
+    return 0
+  fi
+  find "$TMP_DIR/bin" -maxdepth 3 -type f -name gs -perm -u+x | head -n 1
+}
+
+if [ -n "$BRIDGE_URL" ] || [ "$HAS_GS_AUTO" -eq 1 ]; then
+  echo "== uploading SCIP index via run-scoped automation bridge (zero-token)"
+  upload_via_bridge
+else
+  echo "== uploading SCIP index via gs CLI"
+  GS_BIN="$(resolve_gs_bin)"
+  if [ -z "$GS_BIN" ] || [ ! -x "$GS_BIN" ]; then
+    echo "could not locate or install gs CLI for SCIP upload" >&2
+    exit 1
+  fi
+  UPLOAD_ARGS=(codeintel upload "$UPLOAD_FILE" --json)
+  if [ -n "$SLICE" ]; then
+    UPLOAD_ARGS+=(--slice "$SLICE")
+  fi
+  if [ -n "${GITSLICE_COMMIT:-}" ]; then
+    UPLOAD_ARGS+=(--commit "$GITSLICE_COMMIT")
+  fi
+  if [ -n "$PATH_PREFIX" ]; then
+    UPLOAD_ARGS+=(--path-prefix "$PATH_PREFIX")
+  fi
+  if [ -n "$RESOLVED_INDEXER_NAME" ]; then
+    UPLOAD_ARGS+=(--indexer "$RESOLVED_INDEXER_NAME")
+  fi
+  UPLOAD_OUT="$(GS_TOKEN="$FALLBACK_TOKEN" GS_SERVER_ADDR="$SERVER_ADDR" "$GS_BIN" "${UPLOAD_ARGS[@]}")"
+  emit_index_outputs_from_json "$UPLOAD_OUT"
+fi

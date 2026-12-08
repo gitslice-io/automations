@@ -21,6 +21,8 @@ Each template lives as a standalone `<name>.yaml` file directly in
 | **Vercel Deploy** | `/gitslice/automations/vercel-deploy@v2.0.0` | `VERCEL_DEPLOY_HOOK_PATH` | `api.vercel.com` | `job_id`, `job_state` |
 | **Cloudflare Deploy** | `/gitslice/automations/cloudflare-deploy@v2.0.0` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com`, `registry.npmjs.org` | `version_id`, `deployment_url` |
 | **Forbid Dependencies** | `/gitslice/automations/forbid-deps` | _(none)_ | _(none)_ | `violations_count`, `checked_files`, `skipped_files`, `truncated`, `status` |
+| **SCIP Code Intelligence (Go)** | `/gitslice/automations/codeintel-scip` | _(none — automatic per-run token)_ | `proxy.golang.org`, `sum.golang.org` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count` |
+| **SCIP Code Intelligence (TypeScript/JS)** | `/gitslice/automations/codeintel-scip-ts` | _(none — automatic per-run token)_ | `registry.npmjs.org` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count` |
 
 Inspect any template's full input schema, secrets, network hosts, and available
 tags from the CLI:
@@ -207,6 +209,46 @@ automations:
 ```
 
 Pass `rules_json` to enforce multiple architectural boundaries in a single run.
+
+### 9. SCIP Code Intelligence (`codeintel-scip` & `codeintel-scip-ts`)
+
+Generate compiler-grade SCIP code intelligence indexes and upload them directly
+to Gitslice CodeIntelService with **zero user tokens or folder secrets**—every
+automation run authenticates automatically over its scoped run bridge:
+
+```yaml
+# /acme/app/.gitslice/automations.yaml
+version: 1
+automations:
+  codeintel-go:
+    on: [push, manual]
+    paths: ["**/*.go", "**/go.mod", "**/go.sum"]
+    network: [proxy.golang.org, sum.golang.org]
+    action:
+      uses: /gitslice/automations/codeintel-scip
+```
+
+For TypeScript/JavaScript projects, use `codeintel-scip-ts` (curated Node.js 22
+container):
+
+```yaml
+# /acme/web/.gitslice/automations.yaml
+version: 1
+automations:
+  codeintel-ts:
+    on: [push, manual]
+    paths: ["**/*.ts", "**/*.tsx", "package.json", "tsconfig.json"]
+    network: [registry.npmjs.org]
+    action:
+      uses: /gitslice/automations/codeintel-scip-ts
+      with:
+        install_command: "pnpm install --frozen-lockfile"
+```
+
+Both templates auto-resolve the target slice from the automation's folder (pass
+`slice`, `workdir`, or `path_prefix` for monorepo subprojects) and emit
+`index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`,
+`symbol_count`, and `occurrence_count` outputs.
 
 ## Running Tests & Validation Locally
 

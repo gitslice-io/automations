@@ -1,0 +1,61 @@
+# Official first-party reusable template: /gitslice/automations/codeintel-scip-ts
+# Generates and uploads TypeScript/JavaScript SCIP code intelligence inside
+# Gitslice's curated Node.js 22 container with zero user tokens or secrets.
+version: 1
+description: Generate and upload a TypeScript/JavaScript SCIP code intelligence index with zero user tokens (Node.js runtime)
+inputs:
+  indexer:
+    type: choice
+    description: SCIP indexer to run (defaults to typescript via @sourcegraph/scip-typescript)
+    options: [typescript, python, custom]
+    default: typescript
+  slice:
+    type: string
+    description: Optional target slice (account/slice or account:slice); leave empty to auto-resolve from the automation's folder
+    default: ""
+    pattern: "^(|[A-Za-z0-9_-]+[/:][A-Za-z0-9_-]+)$"
+  workdir:
+    type: string
+    description: Relative working directory within the checked-out folder to index
+    default: "."
+  path_prefix:
+    type: string
+    description: Optional sub-root path prefix within the slice for monorepo subprojects
+    default: ""
+  scip_args:
+    type: string
+    description: Optional extra space-separated flags passed to the SCIP indexer
+    default: ""
+  command:
+    type: string
+    description: Custom shell command that generates scip_file (required when indexer is custom)
+    default: ""
+  install_command:
+    type: string
+    description: Optional dependency install command before indexing (e.g. npm ci or pnpm install --frozen-lockfile)
+    default: ""
+  scip_file:
+    type: string
+    description: Relative path to the generated .scip file (used when indexer is custom)
+    default: index.scip
+  indexer_version:
+    type: string
+    description: npm package version tag for the SCIP indexer (e.g. latest or 0.3.14)
+    default: latest
+    pattern: "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$"
+  server_addr:
+    type: string
+    description: Gitslice server address (only used when invoked outside a Gitslice automation run)
+    default: api.gitslice.io:443
+  gs_bin:
+    type: string
+    description: Optional path to a gs CLI binary (only used when invoked outside a Gitslice automation run)
+    default: ""
+network: [registry.npmjs.org]
+timeout: 15m
+action:
+  bash:
+    runtime: node
+    size: standard-1
+    checkout: folder
+    script: scripts/codeintel-scip.sh

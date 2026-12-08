@@ -1,0 +1,61 @@
+# Official first-party reusable template: /gitslice/automations/codeintel-scip
+# Generates and uploads compiler-grade SCIP code intelligence with zero user
+# tokens or folder secrets (authenticated automatically via the run's bridge).
+version: 1
+description: Generate and upload a SCIP code intelligence index with zero user tokens (Go default; supports typescript, python, rust, or custom)
+inputs:
+  indexer:
+    type: choice
+    description: SCIP indexer to run (go uses scip-go in this Go container; for TypeScript/JS in Node.js use /gitslice/automations/codeintel-scip-ts)
+    options: [go, typescript, python, rust, custom]
+    default: go
+  slice:
+    type: string
+    description: Optional target slice (account/slice or account:slice); leave empty to auto-resolve from the automation's folder
+    default: ""
+    pattern: "^(|[A-Za-z0-9_-]+[/:][A-Za-z0-9_-]+)$"
+  workdir:
+    type: string
+    description: Relative working directory within the checked-out folder to index
+    default: "."
+  path_prefix:
+    type: string
+    description: Optional sub-root path prefix within the slice for monorepo subprojects
+    default: ""
+  scip_args:
+    type: string
+    description: Optional extra space-separated flags passed to the SCIP indexer
+    default: ""
+  command:
+    type: string
+    description: Custom shell command that generates scip_file (required when indexer is custom)
+    default: ""
+  install_command:
+    type: string
+    description: Optional dependency setup command to run before indexing (e.g. go mod download)
+    default: ""
+  scip_file:
+    type: string
+    description: Relative path to the generated .scip file (used when indexer is custom)
+    default: index.scip
+  indexer_version:
+    type: string
+    description: SCIP indexer version tag to install (e.g. latest or v0.1.25)
+    default: latest
+    pattern: "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$"
+  server_addr:
+    type: string
+    description: Gitslice server address (only used when invoked outside a Gitslice automation run)
+    default: api.gitslice.io:443
+  gs_bin:
+    type: string
+    description: Optional path to a gs CLI binary (only used when invoked outside a Gitslice automation run)
+    default: ""
+network: [proxy.golang.org, sum.golang.org]
+timeout: 15m
+action:
+  bash:
+    runtime: go
+    size: standard-1
+    checkout: folder
+    script: scripts/codeintel-scip.sh

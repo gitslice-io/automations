@@ -858,3 +858,235 @@ test("github-actions-ci.sh caps large job logs (>512 KiB) and redacts secrets ac
   }
 });
 
+const codeintelScriptPath = fileURLToPath(new URL("../scripts/codeintel-scip.sh", import.meta.url));
+
+test("codeintel-scip.sh indexes Go via mock scip-go and uploads zero-token via /codeintel bridge", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-go-"));
+  let receivedMethod = "";
+  let receivedUrl = "";
+  let receivedBodyLen = 0;
+
+  const bridgeServer = await startMockHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      receivedMethod = req.method;
+      receivedUrl = req.url;
+      receivedBodyLen = Buffer.concat(chunks).length;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "ci_mock_go_1",
+          slice: "acme/app",
+          commit_id: "sha256:abcdef1234567890",
+          indexer_name: "scip-go",
+          document_count: 14,
+          symbol_count: 82,
+          occurrence_count: 340,
+        }),
+      );
+    });
+  });
+
+  try {
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const gsAutoLog = join(dir, "gs-auto.jsonl");
+
+    // Mock `go install` creating a mock scip-go binary in $GOBIN.
+    writeFileSync(
+      join(binDir, "go"),
+      `#!/usr/bin/env bash
+if [ "$1" = "install" ]; then
+  mkdir -p "$GOBIN"
+  cat > "$GOBIN/scip-go" <<'SCIPGO'
+#!/usr/bin/env bash
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--output" ]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+printf 'MOCK_SCIP_PAYLOAD_GO' > "$out"
+SCIPGO
+  chmod +x "$GOBIN/scip-go"
+  exit 0
+fi
+exit 1
+`,
+    );
+    chmodSync(join(binDir, "go"), 0o755);
+
+    writeFileSync(
+      join(binDir, "gs-auto"),
+      `#!/usr/bin/env bash
+node -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "$@" >> "${gsAutoLog}"
+`,
+    );
+    chmodSync(join(binDir, "gs-auto"), 0o755);
+
+    const res = await runBashAsync(codeintelScriptPath, {
+      cwd: dir,
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+        INPUT_INDEXER: "go",
+        INPUT_SLICE: "acme/app",
+        INPUT_PATH_PREFIX: "services/api",
+        INPUT_INDEXER_VERSION: "v0.1.25",
+      },
+    });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.equal(receivedMethod, "POST");
+    assert.equal(receivedUrl, "/codeintel?slice=acme%2Fapp&path_prefix=services%2Fapi");
+    assert.ok(receivedBodyLen > 0, "expected gzipped SCIP body");
+    assert.match(res.stdout, /uploaded SCIP index ci_mock_go_1 for acme\/app/);
+
+    const calls = readGsAutoCalls(gsAutoLog);
+    assert.ok(calls.some((c) => c[0] === "set-output" && c[1] === "index_id" && c[2] === "ci_mock_go_1"));
+    assert.ok(calls.some((c) => c[0] === "set-output" && c[1] === "document_count" && c[2] === "14"));
+    assert.ok(calls.some((c) => c[0] === "set-output" && c[1] === "symbol_count" && c[2] === "82"));
+  } finally {
+    await bridgeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("codeintel-scip.sh falls back cleanly to gs-auto artifact upload when /codeintel returns 404 (live Cloudflare Containers)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-ts-fallback-"));
+  const bridgeServer = await startMockHttpServer((req, res) => {
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  try {
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const gsAutoLog = join(dir, "gs-auto.jsonl");
+
+    // Mock npx running @sourcegraph/scip-typescript.
+    writeFileSync(
+      join(binDir, "npx"),
+      `#!/usr/bin/env bash
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--output" ]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+printf 'MOCK_SCIP_PAYLOAD_TS' > "$out"
+`,
+    );
+    chmodSync(join(binDir, "npx"), 0o755);
+
+    writeFileSync(
+      join(binDir, "gs-auto"),
+      `#!/usr/bin/env bash
+node -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "$@" >> "${gsAutoLog}"
+if [ "$1" = "artifact" ] && [ "$2" = "upload" ]; then
+  echo '{"id":"art_1","name":"codeintel-typescript.scip.gz","codeintel":{"id":"ci_ts_9","slice":"acme/web","commit_id":"sha256:999999999999","indexer_name":"scip-typescript","document_count":22,"symbol_count":110,"occurrence_count":480}}'
+fi
+`,
+    );
+    chmodSync(join(binDir, "gs-auto"), 0o755);
+
+    const res = await runBashAsync(codeintelScriptPath, {
+      cwd: dir,
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+        INPUT_INDEXER: "typescript",
+      },
+    });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    assert.match(res.stdout, /uploaded SCIP index ci_ts_9 for acme\/web/);
+    const calls = readGsAutoCalls(gsAutoLog);
+    assert.ok(calls.some((c) => c[0] === "artifact" && c[1] === "upload" && c[2] === "codeintel-typescript.scip.gz"));
+    assert.ok(calls.some((c) => c[0] === "set-output" && c[1] === "index_id" && c[2] === "ci_ts_9"));
+    assert.ok(calls.some((c) => c[0] === "set-output" && c[1] === "indexer_name" && c[2] === "scip-typescript"));
+  } finally {
+    await bridgeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("codeintel-scip.sh supports custom indexer, validates traversal/injection, and gracefully skips outside bridge without token", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-custom-"));
+  try {
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const gsLog = join(dir, "gs.log");
+    const mockGs = join(binDir, "gs");
+    writeFileSync(
+      mockGs,
+      `#!/usr/bin/env bash
+echo "ARGS:$*" >> "${gsLog}"
+echo '{"id":"ci_custom_1","slice":"acme/rust","commit_id":"sha256:1111","indexer_name":"rust-analyzer","document_count":5,"symbol_count":10,"occurrence_count":25}'
+`,
+    );
+    chmodSync(mockGs, 0o755);
+
+    // 1. Outside automation bridge without GS_CODEINTEL_TOKEN -> clean exit 0 skip.
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.GITSLICE_BRIDGE_URL;
+    delete cleanEnv.GS_CODEINTEL_TOKEN;
+    delete cleanEnv.GS_TOKEN;
+    const skipRes = spawnSync("bash", [codeintelScriptPath], {
+      cwd: dir,
+      encoding: "utf8",
+      env: { ...cleanEnv, PATH: "/usr/bin:/bin", INPUT_INDEXER: "go" },
+    });
+    assert.equal(skipRes.status, 0, skipRes.stderr + skipRes.stdout);
+    assert.match(skipRes.stdout, /skipping SCIP upload/);
+
+    // 2. Custom command + external token fallback (never prints token!).
+    const secretToken = "gsk_super_secret_codeintel_999";
+    const customRes = spawnSync("bash", [codeintelScriptPath], {
+      cwd: dir,
+      encoding: "utf8",
+      env: {
+        ...cleanEnv,
+        PATH: `${binDir}:/usr/bin:/bin`,
+        GS_CODEINTEL_TOKEN: secretToken,
+        INPUT_INDEXER: "custom",
+        INPUT_COMMAND: "printf 'CUSTOM_SCIP' > custom.scip",
+        INPUT_SCIP_FILE: "custom.scip",
+        INPUT_SLICE: "acme/rust",
+        INPUT_GS_BIN: mockGs,
+      },
+    });
+    assert.equal(customRes.status, 0, customRes.stderr + customRes.stdout);
+    assert.ok(!customRes.stdout.includes(secretToken) && !customRes.stderr.includes(secretToken), "secret token must never be printed");
+    assert.match(readFileSync(gsLog, "utf8"), /codeintel upload .* --json --slice acme\/rust/);
+
+    // 3. Reject workdir traversal.
+    const badDir = spawnSync("bash", [codeintelScriptPath], {
+      cwd: dir,
+      encoding: "utf8",
+      env: { ...cleanEnv, INPUT_WORKDIR: "../escape" },
+    });
+    assert.notEqual(badDir.status, 0);
+    assert.match(badDir.stderr, /relative path/);
+
+    // 4. Reject shell metacharacters in indexer_version.
+    const badVer = spawnSync("bash", [codeintelScriptPath], {
+      cwd: dir,
+      encoding: "utf8",
+      env: { ...cleanEnv, INPUT_INDEXER_VERSION: "latest;rm -rf /" },
+    });
+    assert.notEqual(badVer.status, 0);
+    assert.match(badVer.stderr, /invalid indexer_version/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
