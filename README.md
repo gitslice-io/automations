@@ -21,7 +21,7 @@ Each template lives as a standalone `<name>.yaml` file directly in
 | **Vercel Deploy** | `/gitslice/automations/vercel-deploy@v2.0.0` | `VERCEL_DEPLOY_HOOK_PATH` | `api.vercel.com` | `job_id`, `job_state` |
 | **Cloudflare Deploy** | `/gitslice/automations/cloudflare-deploy@v2.0.0` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com`, `registry.npmjs.org` | `version_id`, `deployment_url` |
 | **Forbid Dependencies** | `/gitslice/automations/forbid-deps` | _(none)_ | _(none)_ | `violations_count`, `checked_files`, `skipped_files`, `truncated`, `status` |
-| **SCIP Code Intelligence (Go)** | `/gitslice/automations/codeintel-scip` | _(none — automatic per-run token)_ | `proxy.golang.org`, `sum.golang.org` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count` |
+| **SCIP Code Intelligence (Go)** | `/gitslice/automations/codeintel-scip` | _(none — automatic per-run token)_ | `proxy.golang.org`, `sum.golang.org`, `storage.googleapis.com` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count` |
 | **SCIP Code Intelligence (TypeScript/JS)** | `/gitslice/automations/codeintel-scip-ts` | _(none — automatic per-run token)_ | `registry.npmjs.org` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count` |
 
 Inspect any template's full input schema, secrets, network hosts, and available
@@ -223,7 +223,7 @@ automations:
   codeintel-go:
     on: [push, manual]
     paths: ["**/*.go", "**/go.mod", "**/go.sum"]
-    network: [proxy.golang.org, sum.golang.org]
+    network: [proxy.golang.org, sum.golang.org, storage.googleapis.com]
     action:
       uses: /gitslice/automations/codeintel-scip
 ```

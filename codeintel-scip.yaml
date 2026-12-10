@@ -40,7 +40,7 @@ inputs:
     default: index.scip
   indexer_version:
     type: string
-    description: SCIP indexer version tag to install (e.g. latest or v0.1.25)
+    description: SCIP indexer version tag to install (e.g. latest, v0.1.26, or v0.2.10)
     default: latest
     pattern: "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$"
   server_addr:
@@ -51,7 +51,7 @@ inputs:
     type: string
     description: Optional path to a gs CLI binary (only used when invoked outside a Gitslice automation run)
     default: ""
-network: [proxy.golang.org, sum.golang.org]
+network: [proxy.golang.org, sum.golang.org, storage.googleapis.com]
 timeout: 15m
 action:
   bash:

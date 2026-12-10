@@ -1089,4 +1089,83 @@ echo '{"id":"ci_custom_1","slice":"acme/rust","commit_id":"sha256:1111","indexer
   }
 });
 
+test("codeintel-scip.sh picks compatible scip-go module path and version for Go 1.24 vs Go 1.26", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-go-ver-"));
+  const bridgeServer = await startMockHttpServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "ci_ver_1", slice: "acme/app", commit_id: "sha256:1111" }));
+    });
+  });
+
+  try {
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const installLog = join(dir, "go-install.log");
+
+    writeFileSync(
+      join(binDir, "go"),
+      `#!/usr/bin/env bash
+if [ "$1" = "env" ] && [ "$2" = "GOVERSION" ]; then
+  echo "\${MOCK_GOVERSION:-go1.24.13}"
+  exit 0
+fi
+if [ "$1" = "install" ]; then
+  echo "PKG=$2 GOTOOLCHAIN=\${GOTOOLCHAIN:-}" >> "${installLog}"
+  mkdir -p "$GOBIN"
+  cat > "$GOBIN/scip-go" <<'SCIPGO'
+#!/usr/bin/env bash
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--output" ]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+printf 'MOCK_SCIP' > "$out"
+SCIPGO
+  chmod +x "$GOBIN/scip-go"
+  exit 0
+fi
+exit 1
+`,
+    );
+    chmodSync(join(binDir, "go"), 0o755);
+
+    const runCase = async (extraEnv) => {
+      const env = {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+        INPUT_INDEXER: "go",
+        INPUT_SLICE: "acme/app",
+        ...extraEnv,
+      };
+      delete env.GOTOOLCHAIN;
+      const res = await runBashAsync(codeintelScriptPath, { cwd: dir, env });
+      assert.equal(res.status, 0, res.stderr + res.stdout);
+    };
+
+    await runCase({ MOCK_GOVERSION: "go1.24.13", INPUT_INDEXER_VERSION: "latest" });
+    await runCase({ MOCK_GOVERSION: "go1.26.1", INPUT_INDEXER_VERSION: "latest" });
+    await runCase({ MOCK_GOVERSION: "go1.24.13", INPUT_INDEXER_VERSION: "v0.1.25" });
+    await runCase({ MOCK_GOVERSION: "go1.24.13", INPUT_INDEXER_VERSION: "v0.2.10" });
+
+    const lines = readFileSync(installLog, "utf8").trim().split("\n");
+    assert.deepEqual(lines, [
+      "PKG=github.com/sourcegraph/scip-go/cmd/scip-go@v0.1.26 GOTOOLCHAIN=local",
+      "PKG=github.com/scip-code/scip-go/cmd/scip-go@latest GOTOOLCHAIN=",
+      "PKG=github.com/sourcegraph/scip-go/cmd/scip-go@v0.1.25 GOTOOLCHAIN=",
+      "PKG=github.com/scip-code/scip-go/cmd/scip-go@v0.2.10 GOTOOLCHAIN=",
+    ]);
+  } finally {
+    await bridgeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
 

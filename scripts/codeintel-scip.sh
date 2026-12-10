@@ -129,8 +129,36 @@ case "$INDEXER" in
       exit 1
     fi
     RESOLVED_INDEXER_NAME="scip-go"
-    echo "== installing github.com/sourcegraph/scip-go/cmd/scip-go@${INDEXER_VERSION}"
-    GOBIN="$TMP_DIR/bin" go install "github.com/sourcegraph/scip-go/cmd/scip-go@${INDEXER_VERSION}"
+    # Upstream moved scip-go from github.com/sourcegraph/scip-go (v0.1.x,
+    # Go 1.24+) to github.com/scip-code/scip-go (v0.2.x, Go 1.25+/1.26+).
+    # Resolving github.com/sourcegraph/scip-go@latest hits v0.2.x, which both
+    # triggers a Go 1.26 toolchain download on Go 1.24 containers and fails
+    # module-path validation. Pick the matching module path and compatible
+    # version automatically.
+    GO_SCIP_PKG=""
+    GO_SCIP_VER="$INDEXER_VERSION"
+    GO_INSTALL_TOOLCHAIN="${GOTOOLCHAIN:-}"
+    if [ "$GO_SCIP_VER" = "latest" ]; then
+      GO_VER_RAW="$(go env GOVERSION 2>/dev/null || go version 2>/dev/null || true)"
+      GO_MINOR="$(printf '%s' "$GO_VER_RAW" | sed -nE 's/.*go1\.([0-9]+).*/\1/p' | head -n 1)"
+      if [ -n "$GO_MINOR" ] && [ "$GO_MINOR" -lt 26 ]; then
+        GO_SCIP_PKG="github.com/sourcegraph/scip-go/cmd/scip-go"
+        GO_SCIP_VER="v0.1.26"
+        GO_INSTALL_TOOLCHAIN="${GO_INSTALL_TOOLCHAIN:-local}"
+      else
+        GO_SCIP_PKG="github.com/scip-code/scip-go/cmd/scip-go"
+      fi
+    elif [[ "$GO_SCIP_VER" == v0.1.* || "$GO_SCIP_VER" == v0.0.* ]]; then
+      GO_SCIP_PKG="github.com/sourcegraph/scip-go/cmd/scip-go"
+    else
+      GO_SCIP_PKG="github.com/scip-code/scip-go/cmd/scip-go"
+    fi
+    echo "== installing ${GO_SCIP_PKG}@${GO_SCIP_VER}"
+    if [ -n "$GO_INSTALL_TOOLCHAIN" ]; then
+      GOBIN="$TMP_DIR/bin" GOTOOLCHAIN="$GO_INSTALL_TOOLCHAIN" go install "${GO_SCIP_PKG}@${GO_SCIP_VER}"
+    else
+      GOBIN="$TMP_DIR/bin" go install "${GO_SCIP_PKG}@${GO_SCIP_VER}"
+    fi
     echo "== indexing Go code with scip-go"
     "$TMP_DIR/bin/scip-go" --output "$SCIP_OUT" "${EXTRA_ARGS[@]}"
     ;;
