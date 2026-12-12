@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { gunzipSync } from "node:zlib";
 
 import slackNotify, { buildSlackPayload } from "../workers/slack-notify.js";
 import githubDispatch, { buildGitHubDispatchRequest } from "../workers/github-dispatch.js";
@@ -1161,6 +1162,126 @@ exit 1
       "PKG=github.com/sourcegraph/scip-go/cmd/scip-go@v0.1.25 GOTOOLCHAIN=",
       "PKG=github.com/scip-code/scip-go/cmd/scip-go@v0.2.10 GOTOOLCHAIN=",
     ]);
+  } finally {
+    await bridgeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("codeintel-scip.sh indexes every module in a multi-module go.work workspace with GOWORK=off and merges prefixed SCIP paths", async (t) => {
+  const realGo = spawnSync("which", ["go"], { encoding: "utf8" });
+  if (realGo.status !== 0 || !realGo.stdout.trim()) {
+    t.skip("go binary not available in test environment");
+    return;
+  }
+  const realGoBin = realGo.stdout.trim();
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-gowork-"));
+  let receivedBody = Buffer.alloc(0);
+
+  const bridgeServer = await startMockHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      receivedBody = Buffer.concat(chunks);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "ci_mock_gowork_1",
+          slice: "acme/monorepo",
+          commit_id: "sha256:1234567890abcdef",
+          indexer_name: "scip-go",
+          document_count: 3,
+          symbol_count: 10,
+          occurrence_count: 25,
+        }),
+      );
+    });
+  });
+
+  try {
+    mkdirSync(join(dir, "cli"), { recursive: true });
+    mkdirSync(join(dir, "server"), { recursive: true });
+    writeFileSync(join(dir, "go.work"), "go 1.24\n\nuse (\n\t.\n\t./cli\n\t./server\n)\n");
+    writeFileSync(join(dir, "go.mod"), "module example.com/root\n\ngo 1.24\n");
+    writeFileSync(join(dir, "cli", "go.mod"), "module example.com/root/cli\n\ngo 1.24\n");
+    writeFileSync(join(dir, "server", "go.mod"), "module example.com/root/server\n\ngo 1.24\n");
+
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const scipLog = join(dir, "scip-calls.log");
+
+    // Mock `go install` to create a mock scip-go emitting valid minimal SCIP protobuf
+    // bytes per module, while delegating `go work` and `go run` to the real Go toolchain.
+    writeFileSync(
+      join(binDir, "go"),
+      `#!/usr/bin/env bash
+if [ "$1" = "install" ]; then
+  mkdir -p "$GOBIN"
+  cat > "$GOBIN/scip-go" <<'SCIPGO'
+#!/usr/bin/env bash
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--output" ]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+echo "CWD=$(pwd) GOWORK=\${GOWORK:-}" >> "${scipLog}"
+node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+function encodeVarint(v) {
+  const out = [];
+  while (v > 0x7f) { out.push((v & 0x7f) | 0x80); v >>>= 7; }
+  out.push(v);
+  return Buffer.from(out);
+}
+function fieldBytes(num, buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf, "utf8");
+  return Buffer.concat([encodeVarint((num << 3) | 2), encodeVarint(b.length), b]);
+}
+const mod = path.basename(process.cwd());
+const meta = fieldBytes(2, Buffer.concat([fieldBytes(1, "scip-go"), fieldBytes(2, "0.1.26")]));
+const rel = mod === "cli" ? "internal/warm_cache.go" : mod === "server" ? "service/codeintel.go" : "cmd/main.go";
+const doc = fieldBytes(1, rel);
+const badDoc = fieldBytes(1, "../../../../.cache/go-build/generated.go");
+const payload = Buffer.concat([fieldBytes(1, meta), fieldBytes(2, doc), fieldBytes(2, badDoc)]);
+fs.writeFileSync(process.argv[1], payload);
+' "$out"
+SCIPGO
+  chmod +x "$GOBIN/scip-go"
+  exit 0
+fi
+exec "${realGoBin}" "$@"
+`,
+    );
+    chmodSync(join(binDir, "go"), 0o755);
+
+    const res = await runBashAsync(codeintelScriptPath, {
+      cwd: dir,
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+        INPUT_INDEXER: "go",
+        INPUT_SLICE: "acme/monorepo",
+        INPUT_INDEXER_VERSION: "v0.1.26",
+      },
+    });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+
+    const calls = readFileSync(scipLog, "utf8").trim().split("\n");
+    assert.equal(calls.length, 3, `expected 3 scip-go invocations, got: ${calls.join("; ")}`);
+    assert.ok(calls.every((line) => line.includes("GOWORK=off")), `expected GOWORK=off on every run: ${calls.join("; ")}`);
+
+    const raw = gunzipSync(receivedBody);
+    const text = raw.toString("utf8");
+    assert.ok(text.includes("cmd/main.go"), "expected root doc cmd/main.go");
+    assert.ok(text.includes("cli/internal/warm_cache.go"), "expected prefixed cli/internal/warm_cache.go");
+    assert.ok(text.includes("server/service/codeintel.go"), "expected prefixed server/service/codeintel.go");
+    assert.ok(!text.includes(".cache/go-build"), "expected out-of-tree ../ cache docs to be dropped");
   } finally {
     await bridgeServer.close();
     rmSync(dir, { recursive: true, force: true });

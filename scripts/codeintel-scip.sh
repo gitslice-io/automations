@@ -159,8 +159,246 @@ case "$INDEXER" in
     else
       GOBIN="$TMP_DIR/bin" go install "${GO_SCIP_PKG}@${GO_SCIP_VER}"
     fi
-    echo "== indexing Go code with scip-go"
-    "$TMP_DIR/bin/scip-go" --output "$SCIP_OUT" "${EXTRA_ARGS[@]}"
+
+    GO_WORK_MODULES=()
+    if [ -f "$WORK_ABS/go.work" ]; then
+      cat > "$TMP_DIR/scip_merge.go" <<'GOMERGE'
+package main
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path"
+	"strings"
+)
+
+func main() {
+	listWork := flag.Bool("list-gowork", false, "parse go work edit -json from stdin")
+	outPath := flag.String("out", "", "output merged .scip path")
+	flag.Parse()
+
+	if *listWork {
+		var w struct {
+			Use []struct {
+				DiskPath string `json:"DiskPath"`
+			} `json:"Use"`
+		}
+		if err := json.NewDecoder(os.Stdin).Decode(&w); err != nil {
+			fmt.Fprintf(os.Stderr, "parse go.work json: %v\n", err)
+			os.Exit(1)
+		}
+		for _, u := range w.Use {
+			p := strings.TrimSpace(u.DiskPath)
+			if p != "" {
+				fmt.Println(p)
+			}
+		}
+		return
+	}
+
+	if *outPath == "" {
+		fmt.Fprintln(os.Stderr, "-out is required")
+		os.Exit(2)
+	}
+	var out bytes.Buffer
+	wroteMeta := false
+	for _, arg := range flag.Args() {
+		idx := strings.IndexByte(arg, '=')
+		if idx < 0 {
+			fmt.Fprintf(os.Stderr, "invalid input spec (expected prefix=path): %q\n", arg)
+			os.Exit(2)
+		}
+		prefix := strings.Trim(strings.ReplaceAll(arg[:idx], "\\", "/"), "/")
+		if prefix == "." {
+			prefix = ""
+		}
+		raw, err := os.ReadFile(arg[idx+1:])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "read %s: %v\n", arg[idx+1:], err)
+			os.Exit(1)
+		}
+		if err := appendSCIP(&out, raw, prefix, &wroteMeta); err != nil {
+			fmt.Fprintf(os.Stderr, "merge %s: %v\n", arg[idx+1:], err)
+			os.Exit(1)
+		}
+	}
+	if err := os.WriteFile(*outPath, out.Bytes(), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "write %s: %v\n", *outPath, err)
+		os.Exit(1)
+	}
+}
+
+func appendSCIP(out *bytes.Buffer, b []byte, prefix string, wroteMeta *bool) error {
+	for i := 0; i < len(b); {
+		fieldStart := i
+		tag, n := binary.Uvarint(b[i:])
+		if n <= 0 {
+			return fmt.Errorf("invalid tag varint at %d", i)
+		}
+		i += n
+		fn := tag >> 3
+		wt := tag & 7
+		valStart := i
+		end, err := skipField(b, i, wt)
+		if err != nil {
+			return err
+		}
+		i = end
+		switch fn {
+		case 1: // metadata
+			if !*wroteMeta {
+				out.Write(b[fieldStart:end])
+				*wroteMeta = true
+			}
+		case 2: // Document
+			if wt != 2 {
+				out.Write(b[fieldStart:end])
+				continue
+			}
+			ln, m := binary.Uvarint(b[valStart:end])
+			if m <= 0 || valStart+m+int(ln) != end {
+				return fmt.Errorf("invalid document length")
+			}
+			rewritten, keep, err := rewriteDocument(b[valStart+m:end], prefix)
+			if err != nil {
+				return err
+			}
+			if !keep {
+				continue
+			}
+			writeBytesField(out, 2, rewritten)
+		default:
+			out.Write(b[fieldStart:end])
+		}
+	}
+	return nil
+}
+
+func rewriteDocument(doc []byte, prefix string) ([]byte, bool, error) {
+	var out bytes.Buffer
+	hasPath := false
+	for i := 0; i < len(doc); {
+		fieldStart := i
+		tag, n := binary.Uvarint(doc[i:])
+		if n <= 0 {
+			return nil, false, fmt.Errorf("invalid doc tag at %d", i)
+		}
+		i += n
+		fn := tag >> 3
+		wt := tag & 7
+		valStart := i
+		end, err := skipField(doc, i, wt)
+		if err != nil {
+			return nil, false, err
+		}
+		i = end
+		if fn == 1 && wt == 2 {
+			ln, m := binary.Uvarint(doc[valStart:end])
+			if m <= 0 || valStart+m+int(ln) != end {
+				return nil, false, fmt.Errorf("invalid relative_path length")
+			}
+			rel := strings.ReplaceAll(string(doc[valStart+m:end]), "\\", "/")
+			rel = strings.TrimPrefix(rel, "./")
+			if rel == "" || strings.HasPrefix(rel, "/") {
+				return nil, false, nil
+			}
+			for _, seg := range strings.Split(rel, "/") {
+				if seg == ".." {
+					return nil, false, nil
+				}
+			}
+			if prefix != "" {
+				rel = path.Join(prefix, rel)
+			}
+			writeBytesField(&out, 1, []byte(rel))
+			hasPath = true
+		} else {
+			out.Write(doc[fieldStart:end])
+		}
+	}
+	if !hasPath {
+		return nil, false, nil
+	}
+	return out.Bytes(), true, nil
+}
+
+func skipField(b []byte, i int, wt uint64) (int, error) {
+	switch wt {
+	case 0:
+		_, n := binary.Uvarint(b[i:])
+		if n <= 0 {
+			return 0, io.ErrUnexpectedEOF
+		}
+		return i + n, nil
+	case 1:
+		if i+8 > len(b) {
+			return 0, io.ErrUnexpectedEOF
+		}
+		return i + 8, nil
+	case 2:
+		ln, n := binary.Uvarint(b[i:])
+		if n <= 0 || i+n+int(ln) > len(b) {
+			return 0, io.ErrUnexpectedEOF
+		}
+		return i + n + int(ln), nil
+	case 5:
+		if i+4 > len(b) {
+			return 0, io.ErrUnexpectedEOF
+		}
+		return i + 4, nil
+	default:
+		return 0, fmt.Errorf("unsupported wire type %d", wt)
+	}
+}
+
+func writeBytesField(out *bytes.Buffer, fieldNum uint64, payload []byte) {
+	var buf [20]byte
+	n := binary.PutUvarint(buf[:], (fieldNum<<3)|2)
+	out.Write(buf[:n])
+	n = binary.PutUvarint(buf[:], uint64(len(payload)))
+	out.Write(buf[:n])
+	out.Write(payload)
+}
+GOMERGE
+      while IFS= read -r mod_rel; do
+        [ -z "$mod_rel" ] && continue
+        mod_rel="${mod_rel#./}"
+        [ -z "$mod_rel" ] && mod_rel="."
+        if [[ "$mod_rel" = /* || "$mod_rel" == *".."* ]]; then
+          continue
+        fi
+        if [ -f "$WORK_ABS/$mod_rel/go.mod" ]; then
+          GO_WORK_MODULES+=("$mod_rel")
+        fi
+      done < <(go work edit -json | (cd "$TMP_DIR" && GOWORK=off go run scip_merge.go -list-gowork))
+    fi
+
+    if [ "${#GO_WORK_MODULES[@]}" -gt 1 ] || { [ "${#GO_WORK_MODULES[@]}" -eq 1 ] && [ "${GO_WORK_MODULES[0]}" != "." ]; }; then
+      echo "== detected go.work workspace with ${#GO_WORK_MODULES[@]} modules: ${GO_WORK_MODULES[*]}"
+      MERGE_ARGS=()
+      mod_idx=0
+      for mod_rel in "${GO_WORK_MODULES[@]}"; do
+        mod_idx=$((mod_idx + 1))
+        mod_scip="$TMP_DIR/mod-${mod_idx}.scip"
+        echo "== indexing Go module ${mod_rel} with scip-go (GOWORK=off)"
+        (cd "$WORK_ABS/$mod_rel" && GOWORK=off "$TMP_DIR/bin/scip-go" --output "$mod_scip" "${EXTRA_ARGS[@]}")
+        if [ -s "$mod_scip" ]; then
+          prefix="$mod_rel"
+          [ "$prefix" = "." ] && prefix=""
+          MERGE_ARGS+=("${prefix}=${mod_scip}")
+        fi
+      done
+      echo "== merging ${#MERGE_ARGS[@]} Go module SCIP indexes"
+      (cd "$TMP_DIR" && GOWORK=off go run scip_merge.go -out "$SCIP_OUT" "${MERGE_ARGS[@]}")
+    else
+      echo "== indexing Go code with scip-go"
+      GOWORK=off "$TMP_DIR/bin/scip-go" --output "$SCIP_OUT" "${EXTRA_ARGS[@]}"
+    fi
     ;;
 
   typescript)
