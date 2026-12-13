@@ -153,11 +153,60 @@ case "$INDEXER" in
     else
       GO_SCIP_PKG="github.com/scip-code/scip-go/cmd/scip-go"
     fi
+    run_go_download_with_retry() {
+      local label="$1"
+      shift
+      local max_attempts="${CODEINTEL_GO_DOWNLOAD_ATTEMPTS:-3}"
+      local -a retry_delays=(2 5)
+      if [ -n "${CODEINTEL_GO_DOWNLOAD_RETRY_DELAYS:-}" ]; then
+        read -r -a retry_delays <<< "$CODEINTEL_GO_DOWNLOAD_RETRY_DELAYS"
+      fi
+      local attempt=1
+      local err_file="$TMP_DIR/go-download.err"
+      while true; do
+        : > "$err_file"
+        local rc=0
+        if [ "$attempt" -eq 1 ]; then
+          "$@" 2>"$err_file" || rc=$?
+        else
+          local retry_godebug="${GODEBUG:-}"
+          case ",${retry_godebug}," in
+            *,http2client=*) ;;
+            *) retry_godebug="${retry_godebug:+${retry_godebug},}http2client=0" ;;
+          esac
+          local retry_goproxy="${GOPROXY:-https://proxy.golang.org,direct}"
+          GODEBUG="$retry_godebug" GOPROXY="$retry_goproxy" "$@" 2>"$err_file" || rc=$?
+        fi
+        if [ -s "$err_file" ]; then
+          cat "$err_file" >&2
+        fi
+        if [ "$rc" -eq 0 ]; then
+          return 0
+        fi
+        if [ "$attempt" -ge "$max_attempts" ]; then
+          return "$rc"
+        fi
+        if grep -Eq 'flate: corrupt input|zip: not a valid zip file' "$err_file"; then
+          echo "== ${label} hit corrupted archive; cleaning Go module cache before retry" >&2
+          go clean -modcache >/dev/null 2>&1 || true
+        fi
+        local delay_idx=$((attempt - 1))
+        local delay="${retry_delays[$delay_idx]:-5}"
+        echo "== ${label} failed (attempt ${attempt}/${max_attempts}, exit ${rc}); retrying in ${delay}s with HTTP/1.1 (GODEBUG=http2client=0)" >&2
+        if [ "$delay" -gt 0 ]; then
+          sleep "$delay"
+        fi
+        attempt=$((attempt + 1))
+      done
+    }
+
     echo "== installing ${GO_SCIP_PKG}@${GO_SCIP_VER}"
     if [ -n "$GO_INSTALL_TOOLCHAIN" ]; then
-      GOBIN="$TMP_DIR/bin" GOTOOLCHAIN="$GO_INSTALL_TOOLCHAIN" go install "${GO_SCIP_PKG}@${GO_SCIP_VER}"
+      run_go_download_with_retry "go install ${GO_SCIP_PKG}@${GO_SCIP_VER}" \
+        env GOBIN="$TMP_DIR/bin" GOTOOLCHAIN="$GO_INSTALL_TOOLCHAIN" go install "${GO_SCIP_PKG}@${GO_SCIP_VER}"
     else
-      GOBIN="$TMP_DIR/bin" go install "${GO_SCIP_PKG}@${GO_SCIP_VER}"
+      run_go_download_with_retry "go install ${GO_SCIP_PKG}@${GO_SCIP_VER}" \
+        env GOBIN="$TMP_DIR/bin" go install "${GO_SCIP_PKG}@${GO_SCIP_VER}"
     fi
 
     write_scip_merge_go() {
@@ -410,7 +459,7 @@ GOMERGE
         (
           cd "$WORK_ABS/$mod_rel"
           if [ -f go.mod ]; then
-            GOWORK=off go mod download
+            run_go_download_with_retry "go mod download (${mod_rel})" env GOWORK=off go mod download
           fi
           GOWORK=off "$TMP_DIR/bin/scip-go" --output "$mod_scip" "${EXTRA_ARGS[@]}"
         )
@@ -425,7 +474,7 @@ GOMERGE
     else
       echo "== indexing Go code with scip-go"
       if [ -f go.mod ]; then
-        GOWORK=off go mod download
+        run_go_download_with_retry "go mod download" env GOWORK=off go mod download
       fi
       GOWORK=off "$TMP_DIR/bin/scip-go" --output "$SCIP_OUT" "${EXTRA_ARGS[@]}"
     fi

@@ -1403,5 +1403,101 @@ exec "${realGoBin}" "$@"
   }
 });
 
+test("codeintel-scip.sh retries transient Go download failures with HTTP/1.1 and cleans modcache on corrupt archives", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-go-retry-"));
+  const bridgeServer = await startMockHttpServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "ci_retry_1", slice: "acme/app", commit_id: "sha256:2222" }));
+    });
+  });
+
+  try {
+    writeFileSync(join(dir, "go.mod"), "module example.com/app\n\ngo 1.24\n");
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const callLog = join(dir, "go-calls.log");
+    const installCountFile = join(dir, "install.count");
+    const downloadCountFile = join(dir, "download.count");
+
+    writeFileSync(
+      join(binDir, "go"),
+      `#!/usr/bin/env bash
+echo "ARGS=$* GODEBUG=\${GODEBUG:-} GOWORK=\${GOWORK:-}" >> "${callLog}"
+if [ "$1" = "clean" ] && [ "$2" = "-modcache" ]; then
+  exit 0
+fi
+if [ "$1" = "install" ]; then
+  n=0
+  [ -f "${installCountFile}" ] && n="$(cat "${installCountFile}")"
+  n=$((n + 1))
+  echo "$n" > "${installCountFile}"
+  if [ "$n" -eq 1 ]; then
+    echo "main.go:13:2: zip: not a valid zip file" >&2
+    exit 1
+  fi
+  mkdir -p "$GOBIN"
+  cat > "$GOBIN/scip-go" <<'SCIPGO'
+#!/usr/bin/env bash
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--output" ]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+printf 'MOCK_SCIP' > "$out"
+SCIPGO
+  chmod +x "$GOBIN/scip-go"
+  exit 0
+fi
+if [ "$1" = "mod" ] && [ "$2" = "download" ]; then
+  n=0
+  [ -f "${downloadCountFile}" ] && n="$(cat "${downloadCountFile}")"
+  n=$((n + 1))
+  echo "$n" > "${downloadCountFile}"
+  if [ "$n" -eq 1 ]; then
+    echo "go: github.com/klauspost/compress@v1.17.11: reading https://proxy.golang.org/github.com/klauspost/compress/@v/v1.17.11.zip: 400 Bad Request" >&2
+    exit 1
+  fi
+  exit 0
+fi
+exit 1
+`,
+    );
+    chmodSync(join(binDir, "go"), 0o755);
+
+    const res = await runBashAsync(codeintelScriptPath, {
+      cwd: dir,
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+        INPUT_INDEXER: "go",
+        INPUT_SLICE: "acme/app",
+        INPUT_INDEXER_VERSION: "v0.1.26",
+        CODEINTEL_GO_DOWNLOAD_RETRY_DELAYS: "0 0",
+      },
+    });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+
+    const lines = readFileSync(callLog, "utf8").trim().split("\n");
+    assert.deepEqual(lines, [
+      "ARGS=install github.com/sourcegraph/scip-go/cmd/scip-go@v0.1.26 GODEBUG= GOWORK=",
+      "ARGS=clean -modcache GODEBUG= GOWORK=",
+      "ARGS=install github.com/sourcegraph/scip-go/cmd/scip-go@v0.1.26 GODEBUG=http2client=0 GOWORK=",
+      "ARGS=mod download GODEBUG= GOWORK=off",
+      "ARGS=mod download GODEBUG=http2client=0 GOWORK=off",
+    ]);
+  } finally {
+    await bridgeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
 
 
