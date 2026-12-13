@@ -160,8 +160,8 @@ case "$INDEXER" in
       GOBIN="$TMP_DIR/bin" go install "${GO_SCIP_PKG}@${GO_SCIP_VER}"
     fi
 
-    GO_WORK_MODULES=()
-    if [ -f "$WORK_ABS/go.work" ]; then
+    write_scip_merge_go() {
+      [ -f "$TMP_DIR/scip_merge.go" ] && return 0
       cat > "$TMP_DIR/scip_merge.go" <<'GOMERGE'
 package main
 
@@ -365,6 +365,11 @@ func writeBytesField(out *bytes.Buffer, fieldNum uint64, payload []byte) {
 	out.Write(payload)
 }
 GOMERGE
+    }
+
+    GO_WORK_MODULES=()
+    if [ -f "$WORK_ABS/go.work" ]; then
+      write_scip_merge_go
       while IFS= read -r mod_rel; do
         [ -z "$mod_rel" ] && continue
         mod_rel="${mod_rel#./}"
@@ -376,10 +381,26 @@ GOMERGE
           GO_WORK_MODULES+=("$mod_rel")
         fi
       done < <(go work edit -json | (cd "$TMP_DIR" && GOWORK=off go run scip_merge.go -list-gowork))
+    else
+      while IFS= read -r mod_file; do
+        [ -z "$mod_file" ] && continue
+        mod_rel="$(dirname "$mod_file")"
+        mod_rel="${mod_rel#./}"
+        [ -z "$mod_rel" ] && mod_rel="."
+        if [[ "$mod_rel" = /* || "$mod_rel" == *".."* ]]; then
+          continue
+        fi
+        GO_WORK_MODULES+=("$mod_rel")
+      done < <(
+        find . \
+          \( -name .git -o -name .gs -o -name vendor -o -name testdata -o -name node_modules -o -name target -o -name dist -o -name build \) -prune \
+          -o -name go.mod -print | LC_ALL=C sort
+      )
     fi
 
     if [ "${#GO_WORK_MODULES[@]}" -gt 1 ] || { [ "${#GO_WORK_MODULES[@]}" -eq 1 ] && [ "${GO_WORK_MODULES[0]}" != "." ]; }; then
-      echo "== detected go.work workspace with ${#GO_WORK_MODULES[@]} modules: ${GO_WORK_MODULES[*]}"
+      write_scip_merge_go
+      echo "== detected ${#GO_WORK_MODULES[@]} Go modules: ${GO_WORK_MODULES[*]}"
       MERGE_ARGS=()
       mod_idx=0
       for mod_rel in "${GO_WORK_MODULES[@]}"; do

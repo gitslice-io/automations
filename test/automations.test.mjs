@@ -1288,5 +1288,120 @@ exec "${realGoBin}" "$@"
   }
 });
 
+test("codeintel-scip.sh auto-discovers nested go.mod sub-modules when go.work is absent", async (t) => {
+  const realGo = spawnSync("which", ["go"], { encoding: "utf8" });
+  if (realGo.status !== 0 || !realGo.stdout.trim()) {
+    t.skip("go binary not available in test environment");
+    return;
+  }
+  const realGoBin = realGo.stdout.trim();
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-nested-gomod-"));
+  let receivedBody = Buffer.alloc(0);
+
+  const bridgeServer = await startMockHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      receivedBody = Buffer.concat(chunks);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "ci_mock_nested_1",
+          slice: "acme/client",
+          commit_id: "sha256:fedcba0987654321",
+          indexer_name: "scip-go",
+          document_count: 3,
+          symbol_count: 9,
+          occurrence_count: 18,
+        }),
+      );
+    });
+  });
+
+  try {
+    mkdirSync(join(dir, "fusefs"), { recursive: true });
+    mkdirSync(join(dir, "nfsfs"), { recursive: true });
+    mkdirSync(join(dir, "testdata", "ignored"), { recursive: true });
+    writeFileSync(join(dir, "go.mod"), "module example.com/client\n\ngo 1.24\n");
+    writeFileSync(join(dir, "fusefs", "go.mod"), "module example.com/client/fusefs\n\ngo 1.24\n");
+    writeFileSync(join(dir, "nfsfs", "go.mod"), "module example.com/client/nfsfs\n\ngo 1.24\n");
+    writeFileSync(join(dir, "testdata", "ignored", "go.mod"), "module example.com/ignored\n\ngo 1.24\n");
+
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const scipLog = join(dir, "scip-calls.log");
+
+    writeFileSync(
+      join(binDir, "go"),
+      `#!/usr/bin/env bash
+if [ "$1" = "install" ]; then
+  mkdir -p "$GOBIN"
+  cat > "$GOBIN/scip-go" <<'SCIPGO'
+#!/usr/bin/env bash
+out=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--output" ]; then
+    out="$2"
+    shift 2
+  else
+    shift
+  fi
+done
+echo "CWD=$(pwd) GOWORK=\${GOWORK:-}" >> "${scipLog}"
+node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+function encodeVarint(v) {
+  const out = [];
+  while (v > 0x7f) { out.push((v & 0x7f) | 0x80); v >>>= 7; }
+  out.push(v);
+  return Buffer.from(out);
+}
+function fieldBytes(num, buf) {
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf, "utf8");
+  return Buffer.concat([encodeVarint((num << 3) | 2), encodeVarint(b.length), b]);
+}
+const mod = path.basename(process.cwd());
+const meta = fieldBytes(2, Buffer.concat([fieldBytes(1, "scip-go"), fieldBytes(2, "0.1.26")]));
+const rel = mod === "fusefs" ? "mount.go" : mod === "nfsfs" ? "server.go" : "remote.go";
+const payload = Buffer.concat([fieldBytes(1, meta), fieldBytes(2, fieldBytes(1, rel))]);
+fs.writeFileSync(process.argv[1], payload);
+' "$out"
+SCIPGO
+  chmod +x "$GOBIN/scip-go"
+  exit 0
+fi
+exec "${realGoBin}" "$@"
+`,
+    );
+    chmodSync(join(binDir, "go"), 0o755);
+
+    const res = await runBashAsync(codeintelScriptPath, {
+      cwd: dir,
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+        INPUT_INDEXER: "go",
+        INPUT_SLICE: "acme/client",
+        INPUT_INDEXER_VERSION: "v0.1.26",
+      },
+    });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+
+    const calls = readFileSync(scipLog, "utf8").trim().split("\n");
+    assert.equal(calls.length, 3, `expected 3 scip-go calls (skipping testdata), got: ${calls.join("; ")}`);
+    assert.ok(calls.every((line) => line.includes("GOWORK=off")));
+
+    const text = gunzipSync(receivedBody).toString("utf8");
+    assert.ok(text.includes("remote.go"), "expected root remote.go");
+    assert.ok(text.includes("fusefs/mount.go"), "expected fusefs/mount.go");
+    assert.ok(text.includes("nfsfs/server.go"), "expected nfsfs/server.go");
+  } finally {
+    await bridgeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 
