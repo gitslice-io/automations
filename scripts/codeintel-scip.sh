@@ -407,7 +407,13 @@ GOMERGE
         mod_idx=$((mod_idx + 1))
         mod_scip="$TMP_DIR/mod-${mod_idx}.scip"
         echo "== indexing Go module ${mod_rel} with scip-go (GOWORK=off)"
-        (cd "$WORK_ABS/$mod_rel" && GOWORK=off "$TMP_DIR/bin/scip-go" --output "$mod_scip" "${EXTRA_ARGS[@]}")
+        (
+          cd "$WORK_ABS/$mod_rel"
+          if [ -f go.mod ]; then
+            GOWORK=off go mod download
+          fi
+          GOWORK=off "$TMP_DIR/bin/scip-go" --output "$mod_scip" "${EXTRA_ARGS[@]}"
+        )
         if [ -s "$mod_scip" ]; then
           prefix="$mod_rel"
           [ "$prefix" = "." ] && prefix=""
@@ -418,6 +424,9 @@ GOMERGE
       (cd "$TMP_DIR" && GOWORK=off go run scip_merge.go -out "$SCIP_OUT" "${MERGE_ARGS[@]}")
     else
       echo "== indexing Go code with scip-go"
+      if [ -f go.mod ]; then
+        GOWORK=off go mod download
+      fi
       GOWORK=off "$TMP_DIR/bin/scip-go" --output "$SCIP_OUT" "${EXTRA_ARGS[@]}"
     fi
     ;;
