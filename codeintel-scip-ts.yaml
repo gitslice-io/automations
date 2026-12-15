@@ -53,9 +53,13 @@ inputs:
     default: ""
 network: [registry.npmjs.org]
 timeout: 15m
+retry: 2
 action:
   bash:
     runtime: node
     size: standard-1
     checkout: folder
+    cache:
+      - key: "codeintel-scip-ts-tool-v1"
+        paths: ["/home/runner/.cache/codeintel-scip-ts"]
     script: scripts/codeintel-scip.sh

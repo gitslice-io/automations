@@ -116,9 +116,53 @@ fi
 
 cd "$WORK_ABS"
 
+run_npm_with_retry() {
+  local label="$1"
+  shift
+  local max_attempts="${CODEINTEL_NPM_DOWNLOAD_ATTEMPTS:-3}"
+  local -a retry_delays=(2 5)
+  if [ -n "${CODEINTEL_NPM_DOWNLOAD_RETRY_DELAYS:-}" ]; then
+    read -r -a retry_delays <<< "$CODEINTEL_NPM_DOWNLOAD_RETRY_DELAYS"
+  fi
+  local attempt=1
+  local err_file="$TMP_DIR/npm-download.err"
+  local transient_re='FETCH_ERROR|invalid json response body|EINTEGRITY|Z_DATA_ERROR|ERR_PNPM_TARBALL_INTEGRITY|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|ERR_SOCKET_TIMEOUT|socket hang up|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|429 Too Many Requests'
+  local corrupt_re='FETCH_ERROR|invalid json response body|EINTEGRITY|Z_DATA_ERROR|ERR_PNPM_TARBALL_INTEGRITY'
+  while true; do
+    : > "$err_file"
+    local rc=0
+    "$@" 2>"$err_file" || rc=$?
+    if [ -s "$err_file" ]; then
+      cat "$err_file" >&2
+    fi
+    if [ "$rc" -eq 0 ]; then
+      return 0
+    fi
+    if [ "$attempt" -ge "$max_attempts" ] || ! grep -Eq "$transient_re" "$err_file"; then
+      return "$rc"
+    fi
+    if grep -Eq "$corrupt_re" "$err_file" && command -v npm >/dev/null 2>&1; then
+      echo "== ${label} hit corrupted/truncated registry response; cleaning npm cache before retry" >&2
+      npm cache clean --force >/dev/null 2>&1 || true
+    fi
+    local delay_idx=$((attempt - 1))
+    local delay="${retry_delays[$delay_idx]:-5}"
+    echo "== ${label} failed transiently (attempt ${attempt}/${max_attempts}, exit ${rc}); retrying in ${delay}s" >&2
+    if [ "$delay" -gt 0 ]; then
+      sleep "$delay"
+    fi
+    attempt=$((attempt + 1))
+  done
+}
+
 if [ -n "$INSTALL_CMD" ] && [ "$INSTALL_CMD" != "none" ]; then
   echo "+ $INSTALL_CMD"
-  bash -euo pipefail -c "$INSTALL_CMD"
+  run_npm_with_retry "install_command" \
+    env \
+      NPM_CONFIG_AUDIT="${NPM_CONFIG_AUDIT:-false}" \
+      NPM_CONFIG_FUND="${NPM_CONFIG_FUND:-false}" \
+      NPM_CONFIG_FETCH_RETRIES="${NPM_CONFIG_FETCH_RETRIES:-5}" \
+      bash -euo pipefail -c "$INSTALL_CMD"
 fi
 
 RESOLVED_INDEXER_NAME=""
@@ -481,8 +525,8 @@ GOMERGE
     ;;
 
   typescript)
-    if ! command -v npx >/dev/null 2>&1; then
-      echo "npx/node not found in PATH (use /gitslice/automations/codeintel-scip-ts with runtime: node)" >&2
+    if ! command -v node >/dev/null 2>&1 || { ! command -v npm >/dev/null 2>&1 && ! command -v npx >/dev/null 2>&1; }; then
+      echo "node/npm/npx not found in PATH (use /gitslice/automations/codeintel-scip-ts with runtime: node)" >&2
       exit 1
     fi
     RESOLVED_INDEXER_NAME="scip-typescript"
@@ -490,8 +534,66 @@ GOMERGE
     if [ ! -f tsconfig.json ] && [ ! -f jsconfig.json ]; then
       TS_ARGS+=(--infer-tsconfig)
     fi
-    echo "== indexing TypeScript/JavaScript with @sourcegraph/scip-typescript@${INDEXER_VERSION}"
-    npx --yes "@sourcegraph/scip-typescript@${INDEXER_VERSION}" "${TS_ARGS[@]}" "${EXTRA_ARGS[@]}"
+    resolve_scip_ts_entry() {
+      local pkg_dir="$1/node_modules/@sourcegraph/scip-typescript"
+      if [ -f "$pkg_dir/dist/src/main.js" ]; then
+        echo "$pkg_dir/dist/src/main.js"
+        return 0
+      fi
+      if [ -f "$pkg_dir/package.json" ]; then
+        local rel
+        rel="$(node -e 'const p=require(process.argv[1]); const b=typeof p.bin==="string"?p.bin:(p.bin&&p.bin["scip-typescript"]); if(b) console.log(b);' "$pkg_dir/package.json" 2>/dev/null || true)"
+        if [ -n "$rel" ] && [ -f "$pkg_dir/$rel" ]; then
+          echo "$pkg_dir/$rel"
+          return 0
+        fi
+      fi
+      return 1
+    }
+    TS_CACHE_DIR="${CODEINTEL_TS_CACHE_DIR:-}"
+    if [ -z "$TS_CACHE_DIR" ] && [ -d "/home/runner/.cache/codeintel-scip-ts" ] && [ -w "/home/runner/.cache/codeintel-scip-ts" ]; then
+      TS_CACHE_DIR="/home/runner/.cache/codeintel-scip-ts"
+    fi
+    TS_ENTRY=""
+    if [ -n "$TS_CACHE_DIR" ] && command -v npm >/dev/null 2>&1; then
+      mkdir -p "$TS_CACHE_DIR"
+      TS_VER_FILE="$TS_CACHE_DIR/.version"
+      CACHED_VER=""
+      [ -f "$TS_VER_FILE" ] && CACHED_VER="$(cat "$TS_VER_FILE" 2>/dev/null || true)"
+      TS_CANDIDATE="$(resolve_scip_ts_entry "$TS_CACHE_DIR" || true)"
+      if [ -n "$TS_CANDIDATE" ] && [ -n "$CACHED_VER" ] && { [ "$CACHED_VER" = "$INDEXER_VERSION" ] || [ "$INDEXER_VERSION" = "latest" ]; }; then
+        echo "== reusing cached @sourcegraph/scip-typescript@${CACHED_VER} from ${TS_CACHE_DIR}"
+        TS_ENTRY="$TS_CANDIDATE"
+      else
+        echo "== installing @sourcegraph/scip-typescript@${INDEXER_VERSION} into ${TS_CACHE_DIR}"
+        rm -rf "$TS_CACHE_DIR/node_modules" "$TS_CACHE_DIR/package.json" "$TS_CACHE_DIR/package-lock.json" "$TS_VER_FILE"
+        run_npm_with_retry "npm install @sourcegraph/scip-typescript@${INDEXER_VERSION}" \
+          env \
+            NPM_CONFIG_LEGACY_PEER_DEPS=true \
+            NPM_CONFIG_AUDIT=false \
+            NPM_CONFIG_FUND=false \
+            NPM_CONFIG_FETCH_RETRIES="${NPM_CONFIG_FETCH_RETRIES:-5}" \
+            npm install --prefix "$TS_CACHE_DIR" --no-save --no-audit --no-fund --legacy-peer-deps "@sourcegraph/scip-typescript@${INDEXER_VERSION}"
+        TS_CANDIDATE="$(resolve_scip_ts_entry "$TS_CACHE_DIR" || true)"
+        if [ -n "$TS_CANDIDATE" ]; then
+          printf '%s\n' "$INDEXER_VERSION" > "$TS_VER_FILE"
+          TS_ENTRY="$TS_CANDIDATE"
+        fi
+      fi
+    fi
+    if [ -n "$TS_ENTRY" ]; then
+      echo "== indexing TypeScript/JavaScript with cached @sourcegraph/scip-typescript"
+      node "$TS_ENTRY" "${TS_ARGS[@]}" "${EXTRA_ARGS[@]}"
+    else
+      echo "== indexing TypeScript/JavaScript with @sourcegraph/scip-typescript@${INDEXER_VERSION}"
+      run_npm_with_retry "npx @sourcegraph/scip-typescript@${INDEXER_VERSION}" \
+        env \
+          NPM_CONFIG_LEGACY_PEER_DEPS=true \
+          NPM_CONFIG_AUDIT=false \
+          NPM_CONFIG_FUND=false \
+          NPM_CONFIG_FETCH_RETRIES="${NPM_CONFIG_FETCH_RETRIES:-5}" \
+          npx --yes "@sourcegraph/scip-typescript@${INDEXER_VERSION}" "${TS_ARGS[@]}" "${EXTRA_ARGS[@]}"
+    fi
     ;;
 
   python)
@@ -502,7 +604,13 @@ GOMERGE
     RESOLVED_INDEXER_NAME="scip-python"
     PY_ARGS=(index --output "$SCIP_OUT")
     echo "== indexing Python with @sourcegraph/scip-python@${INDEXER_VERSION}"
-    npx --yes "@sourcegraph/scip-python@${INDEXER_VERSION}" "${PY_ARGS[@]}" "${EXTRA_ARGS[@]}"
+    run_npm_with_retry "npx @sourcegraph/scip-python@${INDEXER_VERSION}" \
+      env \
+        NPM_CONFIG_LEGACY_PEER_DEPS=true \
+        NPM_CONFIG_AUDIT=false \
+        NPM_CONFIG_FUND=false \
+        NPM_CONFIG_FETCH_RETRIES="${NPM_CONFIG_FETCH_RETRIES:-5}" \
+        npx --yes "@sourcegraph/scip-python@${INDEXER_VERSION}" "${PY_ARGS[@]}" "${EXTRA_ARGS[@]}"
     ;;
 
   rust)

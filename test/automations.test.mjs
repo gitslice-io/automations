@@ -1498,6 +1498,112 @@ exit 1
   }
 });
 
+test("codeintel-scip.sh caches scip-typescript without symlinks, passes legacy-peer-deps, and retries FETCH_ERROR", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-ts-cache-"));
+  const bridgeServer = await startMockHttpServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "ci_ts_cache_1", slice: "acme/web", commit_id: "sha256:3333" }));
+    });
+  });
+
+  try {
+    writeFileSync(join(dir, "tsconfig.json"), "{}\n");
+    const binDir = join(dir, "bin");
+    const cacheDir = join(dir, "tool-cache");
+    mkdirSync(binDir);
+    mkdirSync(cacheDir);
+    const npmLog = join(dir, "npm-calls.log");
+    const countFile = join(dir, "npm-install.count");
+
+    writeFileSync(
+      join(binDir, "npm"),
+      `#!/usr/bin/env bash
+echo "ARGS=$* LEGACY=\${NPM_CONFIG_LEGACY_PEER_DEPS:-}" >> "${npmLog}"
+if [ "$1" = "cache" ] && [ "$2" = "clean" ]; then
+  exit 0
+fi
+if [ "$1" = "install" ]; then
+  n=0
+  [ -f "${countFile}" ] && n="$(cat "${countFile}")"
+  n=$((n + 1))
+  echo "$n" > "${countFile}"
+  if [ "$n" -eq 1 ]; then
+    echo "npm error code FETCH_ERROR" >&2
+    echo "npm error invalid json response body at https://registry.npmjs.org/svelte reason: Expected ':' after property name in JSON at position 27810" >&2
+    exit 1
+  fi
+  prefix=""
+  while [ $# -gt 0 ]; do
+    if [ "$1" = "--prefix" ]; then
+      prefix="$2"
+      shift 2
+    else
+      shift
+    fi
+  done
+  entry_dir="$prefix/node_modules/@sourcegraph/scip-typescript/dist/src"
+  mkdir -p "$entry_dir"
+  cat > "$entry_dir/main.js" <<'JS'
+const fs = require("node:fs");
+const idx = process.argv.indexOf("--output");
+fs.writeFileSync(process.argv[idx + 1], "MOCK_CACHED_SCIP_TS");
+JS
+  exit 0
+fi
+exit 1
+`,
+    );
+    chmodSync(join(binDir, "npm"), 0o755);
+
+    // 1. Cold run: hits FETCH_ERROR on attempt 1, cleans npm cache, installs into cacheDir, and indexes.
+    const coldRes = await runBashAsync(codeintelScriptPath, {
+      cwd: dir,
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+        INPUT_INDEXER: "typescript",
+        INPUT_SLICE: "acme/web",
+        INPUT_INDEXER_VERSION: "0.6.2",
+        CODEINTEL_TS_CACHE_DIR: cacheDir,
+        CODEINTEL_NPM_DOWNLOAD_RETRY_DELAYS: "0 0",
+      },
+    });
+    assert.equal(coldRes.status, 0, coldRes.stderr + coldRes.stdout);
+    assert.equal(readFileSync(join(cacheDir, ".version"), "utf8").trim(), "0.6.2");
+
+    const coldLines = readFileSync(npmLog, "utf8").trim().split("\n");
+    assert.equal(coldLines.length, 3, `expected fail + cache clean + retry, got: ${coldLines.join("\n")}`);
+    assert.match(coldLines[0], /^ARGS=install .*--legacy-peer-deps @sourcegraph\/scip-typescript@0\.6\.2 LEGACY=true$/);
+    assert.match(coldLines[1], /^ARGS=cache clean --force /);
+    assert.match(coldLines[2], /^ARGS=install .*--legacy-peer-deps @sourcegraph\/scip-typescript@0\.6\.2 LEGACY=true$/);
+
+    // 2. Warm run: reuses cached main.js directly with ZERO npm calls (no .bin symlinks present).
+    writeFileSync(npmLog, "");
+    const warmRes = await runBashAsync(codeintelScriptPath, {
+      cwd: dir,
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH}`,
+        GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+        INPUT_INDEXER: "typescript",
+        INPUT_SLICE: "acme/web",
+        INPUT_INDEXER_VERSION: "0.6.2",
+        CODEINTEL_TS_CACHE_DIR: cacheDir,
+        CODEINTEL_NPM_DOWNLOAD_RETRY_DELAYS: "0 0",
+      },
+    });
+    assert.equal(warmRes.status, 0, warmRes.stderr + warmRes.stdout);
+    assert.match(warmRes.stdout, /reusing cached @sourcegraph\/scip-typescript@0\.6\.2/);
+    assert.equal(readFileSync(npmLog, "utf8").trim(), "", "expected zero npm invocations on warm tool cache hit");
+  } finally {
+    await bridgeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 
 
