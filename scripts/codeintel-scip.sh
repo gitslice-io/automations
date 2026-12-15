@@ -551,8 +551,12 @@ GOMERGE
       return 1
     }
     TS_CACHE_DIR="${CODEINTEL_TS_CACHE_DIR:-}"
-    if [ -z "$TS_CACHE_DIR" ] && [ -d "/home/runner/.cache/codeintel-scip-ts" ] && [ -w "/home/runner/.cache/codeintel-scip-ts" ]; then
-      TS_CACHE_DIR="/home/runner/.cache/codeintel-scip-ts"
+    if [ -z "$TS_CACHE_DIR" ]; then
+      if [ -d "/home/runner/.cache/codeintel-scip-ts" ] && [ -w "/home/runner/.cache/codeintel-scip-ts" ]; then
+        TS_CACHE_DIR="/home/runner/.cache/codeintel-scip-ts"
+      elif [ "${HOME:-}" = "/home/runner" ] && [ -d "/home/runner" ] && [ -w "/home/runner" ]; then
+        TS_CACHE_DIR="/home/runner/.cache/codeintel-scip-ts"
+      fi
     fi
     TS_ENTRY=""
     if [ -n "$TS_CACHE_DIR" ] && command -v npm >/dev/null 2>&1; then
