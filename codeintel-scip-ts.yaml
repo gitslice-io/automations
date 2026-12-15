@@ -40,8 +40,8 @@ inputs:
     default: index.scip
   indexer_version:
     type: string
-    description: npm package version tag for the SCIP indexer (e.g. latest or 0.3.14)
-    default: latest
+    description: npm package version tag for the SCIP indexer (pinned to 0.6.2 by default)
+    default: 0.6.2
     pattern: "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$"
   server_addr:
     type: string

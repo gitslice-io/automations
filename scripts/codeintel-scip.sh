@@ -20,7 +20,7 @@ SCIP_ARGS="${INPUT_SCIP_ARGS:-}"
 CUSTOM_CMD="${INPUT_COMMAND:-}"
 INSTALL_CMD="${INPUT_INSTALL_COMMAND:-}"
 SCIP_FILE="${INPUT_SCIP_FILE:-index.scip}"
-INDEXER_VERSION="${INPUT_INDEXER_VERSION:-latest}"
+INDEXER_VERSION="${INPUT_INDEXER_VERSION:-auto}"
 SERVER_ADDR="${INPUT_SERVER_ADDR:-api.gitslice.io:443}"
 GS_BIN_INPUT="${INPUT_GS_BIN:-}"
 
@@ -182,7 +182,7 @@ case "$INDEXER" in
     GO_SCIP_PKG=""
     GO_SCIP_VER="$INDEXER_VERSION"
     GO_INSTALL_TOOLCHAIN="${GOTOOLCHAIN:-}"
-    if [ "$GO_SCIP_VER" = "latest" ]; then
+    if [ "$GO_SCIP_VER" = "auto" ] || [ "$GO_SCIP_VER" = "latest" ]; then
       GO_VER_RAW="$(go env GOVERSION 2>/dev/null || go version 2>/dev/null || true)"
       GO_MINOR="$(printf '%s' "$GO_VER_RAW" | sed -nE 's/.*go1\.([0-9]+).*/\1/p' | head -n 1)"
       if [ -n "$GO_MINOR" ] && [ "$GO_MINOR" -lt 26 ]; then
@@ -191,6 +191,9 @@ case "$INDEXER" in
         GO_INSTALL_TOOLCHAIN="${GO_INSTALL_TOOLCHAIN:-local}"
       else
         GO_SCIP_PKG="github.com/scip-code/scip-go/cmd/scip-go"
+        if [ "$GO_SCIP_VER" = "auto" ]; then
+          GO_SCIP_VER="v0.2.10"
+        fi
       fi
     elif [[ "$GO_SCIP_VER" == v0.1.* || "$GO_SCIP_VER" == v0.0.* ]]; then
       GO_SCIP_PKG="github.com/sourcegraph/scip-go/cmd/scip-go"
@@ -530,6 +533,10 @@ GOMERGE
       exit 1
     fi
     RESOLVED_INDEXER_NAME="scip-typescript"
+    TS_SCIP_VER="$INDEXER_VERSION"
+    if [ "$TS_SCIP_VER" = "auto" ]; then
+      TS_SCIP_VER="0.6.2"
+    fi
     TS_ARGS=(index --output "$SCIP_OUT")
     if [ ! -f tsconfig.json ] && [ ! -f jsconfig.json ]; then
       TS_ARGS+=(--infer-tsconfig)
@@ -565,22 +572,22 @@ GOMERGE
       CACHED_VER=""
       [ -f "$TS_VER_FILE" ] && CACHED_VER="$(cat "$TS_VER_FILE" 2>/dev/null || true)"
       TS_CANDIDATE="$(resolve_scip_ts_entry "$TS_CACHE_DIR" || true)"
-      if [ -n "$TS_CANDIDATE" ] && [ -n "$CACHED_VER" ] && { [ "$CACHED_VER" = "$INDEXER_VERSION" ] || [ "$INDEXER_VERSION" = "latest" ]; }; then
+      if [ -n "$TS_CANDIDATE" ] && [ -n "$CACHED_VER" ] && { [ "$CACHED_VER" = "$TS_SCIP_VER" ] || [ "$TS_SCIP_VER" = "latest" ]; }; then
         echo "== reusing cached @sourcegraph/scip-typescript@${CACHED_VER} from ${TS_CACHE_DIR}"
         TS_ENTRY="$TS_CANDIDATE"
       else
-        echo "== installing @sourcegraph/scip-typescript@${INDEXER_VERSION} into ${TS_CACHE_DIR}"
+        echo "== installing @sourcegraph/scip-typescript@${TS_SCIP_VER} into ${TS_CACHE_DIR}"
         rm -rf "$TS_CACHE_DIR/node_modules" "$TS_CACHE_DIR/package.json" "$TS_CACHE_DIR/package-lock.json" "$TS_VER_FILE"
-        run_npm_with_retry "npm install @sourcegraph/scip-typescript@${INDEXER_VERSION}" \
+        run_npm_with_retry "npm install @sourcegraph/scip-typescript@${TS_SCIP_VER}" \
           env \
             NPM_CONFIG_LEGACY_PEER_DEPS=true \
             NPM_CONFIG_AUDIT=false \
             NPM_CONFIG_FUND=false \
             NPM_CONFIG_FETCH_RETRIES="${NPM_CONFIG_FETCH_RETRIES:-5}" \
-            npm install --prefix "$TS_CACHE_DIR" --no-save --no-audit --no-fund --legacy-peer-deps "@sourcegraph/scip-typescript@${INDEXER_VERSION}"
+            npm install --prefix "$TS_CACHE_DIR" --no-save --no-audit --no-fund --legacy-peer-deps "@sourcegraph/scip-typescript@${TS_SCIP_VER}"
         TS_CANDIDATE="$(resolve_scip_ts_entry "$TS_CACHE_DIR" || true)"
         if [ -n "$TS_CANDIDATE" ]; then
-          printf '%s\n' "$INDEXER_VERSION" > "$TS_VER_FILE"
+          printf '%s\n' "$TS_SCIP_VER" > "$TS_VER_FILE"
           TS_ENTRY="$TS_CANDIDATE"
         fi
       fi
@@ -589,14 +596,14 @@ GOMERGE
       echo "== indexing TypeScript/JavaScript with cached @sourcegraph/scip-typescript"
       node "$TS_ENTRY" "${TS_ARGS[@]}" "${EXTRA_ARGS[@]}"
     else
-      echo "== indexing TypeScript/JavaScript with @sourcegraph/scip-typescript@${INDEXER_VERSION}"
-      run_npm_with_retry "npx @sourcegraph/scip-typescript@${INDEXER_VERSION}" \
+      echo "== indexing TypeScript/JavaScript with @sourcegraph/scip-typescript@${TS_SCIP_VER}"
+      run_npm_with_retry "npx @sourcegraph/scip-typescript@${TS_SCIP_VER}" \
         env \
           NPM_CONFIG_LEGACY_PEER_DEPS=true \
           NPM_CONFIG_AUDIT=false \
           NPM_CONFIG_FUND=false \
           NPM_CONFIG_FETCH_RETRIES="${NPM_CONFIG_FETCH_RETRIES:-5}" \
-          npx --yes "@sourcegraph/scip-typescript@${INDEXER_VERSION}" "${TS_ARGS[@]}" "${EXTRA_ARGS[@]}"
+          npx --yes "@sourcegraph/scip-typescript@${TS_SCIP_VER}" "${TS_ARGS[@]}" "${EXTRA_ARGS[@]}"
     fi
     ;;
 
@@ -606,15 +613,19 @@ GOMERGE
       exit 1
     fi
     RESOLVED_INDEXER_NAME="scip-python"
+    PY_SCIP_VER="$INDEXER_VERSION"
+    if [ "$PY_SCIP_VER" = "auto" ]; then
+      PY_SCIP_VER="latest"
+    fi
     PY_ARGS=(index --output "$SCIP_OUT")
-    echo "== indexing Python with @sourcegraph/scip-python@${INDEXER_VERSION}"
-    run_npm_with_retry "npx @sourcegraph/scip-python@${INDEXER_VERSION}" \
+    echo "== indexing Python with @sourcegraph/scip-python@${PY_SCIP_VER}"
+    run_npm_with_retry "npx @sourcegraph/scip-python@${PY_SCIP_VER}" \
       env \
         NPM_CONFIG_LEGACY_PEER_DEPS=true \
         NPM_CONFIG_AUDIT=false \
         NPM_CONFIG_FUND=false \
         NPM_CONFIG_FETCH_RETRIES="${NPM_CONFIG_FETCH_RETRIES:-5}" \
-        npx --yes "@sourcegraph/scip-python@${INDEXER_VERSION}" "${PY_ARGS[@]}" "${EXTRA_ARGS[@]}"
+        npx --yes "@sourcegraph/scip-python@${PY_SCIP_VER}" "${PY_ARGS[@]}" "${EXTRA_ARGS[@]}"
     ;;
 
   rust)

@@ -5,8 +5,8 @@ description: Validate .gitslice/ configuration files using a pinned gs CLI relea
 inputs:
   gs_version:
     type: string
-    description: Released gs CLI version to download from gitslice.io/releases (e.g. v0.5.0, or latest)
-    default: latest
+    description: Released gs CLI version to download from gitslice.io/releases (e.g. v0.4.47, or latest)
+    default: v0.4.47
     pattern: "^(latest|v[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?)$"
   severity:
     type: choice

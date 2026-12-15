@@ -1150,6 +1150,8 @@ exit 1
       assert.equal(res.status, 0, res.stderr + res.stdout);
     };
 
+    await runCase({ MOCK_GOVERSION: "go1.24.13" });
+    await runCase({ MOCK_GOVERSION: "go1.26.1" });
     await runCase({ MOCK_GOVERSION: "go1.24.13", INPUT_INDEXER_VERSION: "latest" });
     await runCase({ MOCK_GOVERSION: "go1.26.1", INPUT_INDEXER_VERSION: "latest" });
     await runCase({ MOCK_GOVERSION: "go1.24.13", INPUT_INDEXER_VERSION: "v0.1.25" });
@@ -1157,6 +1159,8 @@ exit 1
 
     const lines = readFileSync(installLog, "utf8").trim().split("\n");
     assert.deepEqual(lines, [
+      "PKG=github.com/sourcegraph/scip-go/cmd/scip-go@v0.1.26 GOTOOLCHAIN=local",
+      "PKG=github.com/scip-code/scip-go/cmd/scip-go@v0.2.10 GOTOOLCHAIN=",
       "PKG=github.com/sourcegraph/scip-go/cmd/scip-go@v0.1.26 GOTOOLCHAIN=local",
       "PKG=github.com/scip-code/scip-go/cmd/scip-go@latest GOTOOLCHAIN=",
       "PKG=github.com/sourcegraph/scip-go/cmd/scip-go@v0.1.25 GOTOOLCHAIN=",

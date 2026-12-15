@@ -8,7 +8,7 @@
 # (failing CI) or advisory warnings (passing CI).
 set -euo pipefail
 
-GS_VERSION="${INPUT_GS_VERSION:-latest}"
+GS_VERSION="${INPUT_GS_VERSION:-v0.4.47}"
 SEVERITY="${INPUT_SEVERITY:-error}"
 TARGET="${INPUT_TARGET:-local}"
 TARGET_PATH="${INPUT_PATH:-.}"
