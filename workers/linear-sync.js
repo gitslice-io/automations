@@ -1,4 +1,4 @@
-// First-party reusable automation: /gitslice/automations/linear-sync
+// First-party reusable automation: //gitslice/automations/linear-sync
 //
 // Extracts Linear issue identifiers (e.g. ENG-123) from inputs or Gitslice
 // changeset/tag metadata and syncs them via Linear's GraphQL API using a

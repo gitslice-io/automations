@@ -1,4 +1,4 @@
-# Official first-party reusable template: /gitslice/automations/forbid-deps@v2.0.0
+# Official first-party reusable template: //gitslice/automations/forbid-deps@v2.0.0
 # Enforce directory and package dependency boundaries on changed files across
 # Go, TypeScript/JavaScript, Python, Rust, and module manifests in a fast V8 Worker.
 version: 1
@@ -6,7 +6,7 @@ description: Enforce directory and package dependency boundaries on changed file
 inputs:
   forbid:
     type: string
-    description: Newline- or comma-separated list of canonical repo directories (e.g. /acme/server, /acme/server/postgres) or external package prefixes (e.g. github.com/jackc/pgx). Repo directories automatically resolve Go module, npm package, and Cargo crate names from their nearest manifest.
+    description: Newline- or comma-separated list of canonical repo directories (e.g. //acme/server, //acme/server/postgres) or external package prefixes (e.g. github.com/jackc/pgx). Repo directories automatically resolve Go module, npm package, and Cargo crate names from their nearest manifest.
     default: ""
   from:
     type: string

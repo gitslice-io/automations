@@ -1,4 +1,4 @@
-# Official first-party reusable template: /gitslice/automations/cloudflare-deploy@v2.0.0
+# Official first-party reusable template: //gitslice/automations/cloudflare-deploy@v2.0.0
 version: 1
 description: Build and deploy a Cloudflare Worker or Pages project with wrangler using a sealed CLOUDFLARE_API_TOKEN
 inputs:

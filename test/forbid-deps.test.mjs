@@ -482,3 +482,81 @@ test("resolveDirectoryTargets respects shared subrequest budget and skips unmatc
   // Unmatched rule should not have been probed at all.
   assert.deepEqual(resolved[1].forbid, ["/gitslice/src/billing/core"]);
 });
+
+test("onEvent handles //gitslice/... depot paths in rules_json cleanly alongside /gitslice/...", async () => {
+  const event = {
+    event: "changeset.updated",
+    folder: "//gitslice/src",
+    changeset: { id: "cs_depot" },
+    inputs: {
+      rules_json: JSON.stringify([
+        {
+          name: "cli-no-server-or-vfs",
+          from: ["cli/**"],
+          forbid: ["//gitslice/src/server", "/gitslice/src/vfs"],
+          allow: ["//gitslice/src/server/authctx", "//gitslice/src/cli/testdata/**"],
+          reason: "CLI must stay decoupled from server and vfs",
+        },
+        {
+          name: "service-no-postgres",
+          from: ["//gitslice/src/server/service/**"],
+          forbid: ["//gitslice/src/server/postgres"],
+          reason: "Services must use storage interfaces",
+        },
+      ]),
+      check_name: "dependency-boundaries",
+    },
+  };
+
+  const gs = makeMockGs({
+    changeset: {
+      id: "cs_depot",
+      currentPatchsetId: "ps_1",
+      patchsets: [
+        {
+          id: "ps_1",
+          fileEdits: [
+            { path: "/gitslice/src/cli/cmd.go", op: "upsert" },
+            { path: "/gitslice/src/cli/testdata/ok.go", op: "upsert" },
+            { path: "/gitslice/src/server/service/svc.go", op: "upsert" },
+          ],
+        },
+      ],
+    },
+    files: {
+      "/gitslice/src/server/go.mod": "module gitslice.io/gitslice/server\n\ngo 1.24\n",
+      "/gitslice/src/vfs/go.mod": "module gitslice.io/gitslice/vfs\n\ngo 1.24\n",
+      "/gitslice/src/cli/cmd.go": [
+        "package cli",
+        'import "gitslice.io/gitslice/server/authctx"',
+        'import "gitslice.io/gitslice/server/service"',
+        'import "gitslice.io/gitslice/vfs/blame"',
+      ].join("\n"),
+      "/gitslice/src/cli/testdata/ok.go": 'package testdata\nimport "gitslice.io/gitslice/server/service"\n',
+      "/gitslice/src/server/service/svc.go": [
+        "package service",
+        'import "gitslice.io/gitslice/server/postgres"',
+        'import "gitslice.io/gitslice/server/storage"',
+      ].join("\n"),
+    },
+  });
+
+  await forbidDeps.onEvent(event, gs);
+
+  assert.equal(gs._outputs.status, "failed");
+  assert.equal(gs._outputs.violations_count, "3");
+  assert.equal(gs._checks.length, 1);
+  const anns = gs._checks[0].annotations;
+  assert.equal(anns.length, 3);
+  assert.equal(anns[0].path, "/gitslice/src/cli/cmd.go");
+  assert.equal(anns[0].startLine, 3);
+  assert.match(anns[0].message, /gitslice\.io\/gitslice\/server\/service/);
+  assert.equal(anns[1].path, "/gitslice/src/cli/cmd.go");
+  assert.equal(anns[1].startLine, 4);
+  assert.match(anns[1].message, /gitslice\.io\/gitslice\/vfs\/blame/);
+  assert.equal(anns[2].path, "/gitslice/src/server/service/svc.go");
+  assert.equal(anns[2].startLine, 2);
+  assert.match(anns[2].message, /gitslice\.io\/gitslice\/server\/postgres/);
+  // Testdata file excluded by //gitslice/src/cli/testdata/** allow glob must not have been read.
+  assert.ok(!gs._readPaths.includes("/gitslice/src/cli/testdata/ok.go"));
+});

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# First-party reusable automation: /gitslice/automations/cloudflare-deploy
+# First-party reusable automation: //gitslice/automations/cloudflare-deploy
 #
 # Builds and deploys a Cloudflare Worker project from the caller's folder
 # checkout inside the curated `node` container runtime using HTTP-Gate.

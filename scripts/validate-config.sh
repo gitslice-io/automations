@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reusable validation script for the /gitslice/automations/validate-config
+# Reusable validation script for the //gitslice/automations/validate-config
 # standalone automation template.
 #
 # Downloads a pinned (or latest) gs CLI release from gitslice.io/releases,

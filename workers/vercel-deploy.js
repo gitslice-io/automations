@@ -1,4 +1,4 @@
-// First-party reusable automation: /gitslice/automations/vercel-deploy
+// First-party reusable automation: //gitslice/automations/vercel-deploy
 //
 // Triggers a Vercel Deploy Hook using a sealed VERCEL_DEPLOY_HOOK_PATH
 // containing the path after https://api.vercel.com/v1/integrations/deploy/

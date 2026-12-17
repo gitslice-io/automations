@@ -1,4 +1,4 @@
-// First-party reusable automation: /gitslice/automations/slack-notify
+// First-party reusable automation: //gitslice/automations/slack-notify
 //
 // Sends a structured Slack Incoming Webhook message using a sealed secret
 // SLACK_WEBHOOK_PATH containing the path after https://hooks.slack.com/services/

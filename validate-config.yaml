@@ -1,4 +1,4 @@
-# Official first-party reusable template: /gitslice/automations/validate-config@v2.0.0
+# Official first-party reusable template: //gitslice/automations/validate-config@v2.0.0
 # Validate .gitslice/ configuration files in CI using a pinned gs CLI release.
 version: 1
 description: Validate .gitslice/ configuration files using a pinned gs CLI release (as error or warning)

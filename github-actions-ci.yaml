@@ -1,4 +1,4 @@
-# Official first-party reusable template: /gitslice/automations/github-actions-ci@v2.0.0
+# Official first-party reusable template: //gitslice/automations/github-actions-ci@v2.0.0
 # Wait for GitHub Actions check runs on a mirrored draft changeset commit and
 # report an automation-owned Gitslice check that can block gs submit.
 version: 1

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reusable GitHub Actions CI bridge script for the /gitslice/automations/github-actions-ci
+# Reusable GitHub Actions CI bridge script for the //gitslice/automations/github-actions-ci
 # standalone automation template.
 #
 # Triggered on `changeset.mirrored` (after Gitslice mirrors a draft changeset to

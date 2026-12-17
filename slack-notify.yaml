@@ -1,4 +1,4 @@
-# Official first-party reusable template: /gitslice/automations/slack-notify@v2.0.0
+# Official first-party reusable template: //gitslice/automations/slack-notify@v2.0.0
 version: 1
 description: Post a formatted Slack notification for push, changeset, tag, check, or pipeline events using a sealed Incoming Webhook path
 inputs:

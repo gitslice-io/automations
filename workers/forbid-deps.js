@@ -1,4 +1,4 @@
-// First-party reusable automation: /gitslice/automations/forbid-deps
+// First-party reusable automation: //gitslice/automations/forbid-deps
 //
 // Fast, zero-container dependency boundary gate running in a V8 Worker.
 // Inspects changed source files and manifests (Go, TypeScript/JavaScript,
@@ -161,6 +161,7 @@ export function normalizePattern(pattern, baseFolder) {
   let pat = String(pattern ?? "").replace(/\\/g, "/").trim();
   if (!pat) return "";
   if (pat.startsWith("./")) pat = pat.slice(2);
+  if (pat.startsWith("//")) pat = "/" + pat.replace(/^\/+/, "");
   if (!pat.startsWith("/") && baseFolder) {
     const base = cleanPath(baseFolder).replace(/\/$/, "");
     if (pat.startsWith("../")) {

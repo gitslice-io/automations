@@ -1,4 +1,4 @@
-# Official first-party reusable template: /gitslice/automations/codeintel-scip-ts
+# Official first-party reusable template: //gitslice/automations/codeintel-scip-ts
 # Generates and uploads TypeScript/JavaScript SCIP code intelligence inside
 # Gitslice's curated Node.js 22 container with zero user tokens or secrets.
 version: 1
@@ -11,7 +11,7 @@ inputs:
     default: typescript
   slice:
     type: string
-    description: Optional target slice (account/slice or account:slice); leave empty to auto-resolve from the automation's folder
+    description: Optional target slice (account/slice); leave empty to auto-resolve from the automation's folder
     default: ""
     pattern: "^(|[A-Za-z0-9_-]+[/:][A-Za-z0-9_-]+)$"
   workdir:

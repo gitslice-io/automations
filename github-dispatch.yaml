@@ -1,4 +1,4 @@
-# Official first-party reusable template: /gitslice/automations/github-dispatch@v2.0.0
+# Official first-party reusable template: //gitslice/automations/github-dispatch@v2.0.0
 version: 1
 description: Trigger a GitHub Actions workflow_dispatch or repository_dispatch event on a GitHub repository
 inputs:

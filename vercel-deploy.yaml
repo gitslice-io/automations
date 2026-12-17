@@ -1,4 +1,4 @@
-# Official first-party reusable template: /gitslice/automations/vercel-deploy@v2.0.0
+# Official first-party reusable template: //gitslice/automations/vercel-deploy@v2.0.0
 version: 1
 description: Trigger a Vercel Deploy Hook and emit job_id and job_state outputs for downstream pipeline steps
 inputs:

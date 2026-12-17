@@ -1,4 +1,4 @@
-# Official first-party reusable template: /gitslice/automations/linear-sync@v2.0.0
+# Official first-party reusable template: //gitslice/automations/linear-sync@v2.0.0
 version: 1
 description: Detect Linear issue keys (such as ENG-123) in changesets, tags, or inputs and post a Gitslice link, comment, and optional state transition
 inputs:

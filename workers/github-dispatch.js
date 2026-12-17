@@ -1,4 +1,4 @@
-// First-party reusable automation: /gitslice/automations/github-dispatch
+// First-party reusable automation: //gitslice/automations/github-dispatch
 //
 // Triggers GitHub Actions workflow_dispatch or repository_dispatch using a
 // sealed GITHUB_TOKEN sent via the Authorization header to api.github.com.

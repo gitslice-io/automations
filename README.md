@@ -6,29 +6,29 @@ in any account can integrate with external platforms in a few lines of YAML—wi
 `egress: direct` required).
 
 Each template lives as a standalone `<name>.yaml` file directly in
-`/gitslice/automations` (outside `.gitslice/`), with its worker modules under
+`//gitslice/automations` (outside `.gitslice/`), with its worker modules under
 `workers/` and container bash scripts under `scripts/`.
 
 ## Catalog (`@v2.0.0`)
 
 | Template | Reference | Secret slot | Network hosts | Outputs |
 | --- | --- | --- | --- | --- |
-| **Slack Notify** | `/gitslice/automations/slack-notify@v2.0.0` | `SLACK_WEBHOOK_PATH` | `hooks.slack.com` | `delivered` |
-| **GitHub Actions Dispatch** | `/gitslice/automations/github-dispatch@v2.0.0` | `GITHUB_TOKEN` | `api.github.com` | `dispatched_url`, `mode` |
-| **GitHub Actions CI Bridge** | `/gitslice/automations/github-actions-ci@v2.0.0` | `GITHUB_TOKEN` | `api.github.com` | `git_sha`, `repo`, `ref`, `outcome`, `total_checks`, `failed_checks` |
-| **Validate Config** | `/gitslice/automations/validate-config@v2.0.0` | _(none)_ | `gitslice.io`, `api.gitslice.io` | `gs_version`, `severity`, `target` |
-| **Linear Issue Sync** | `/gitslice/automations/linear-sync@v2.0.0` | `LINEAR_API_KEY` | `api.linear.app` | `issue_keys`, `issue_urls`, `synced_count` |
-| **Vercel Deploy** | `/gitslice/automations/vercel-deploy@v2.0.0` | `VERCEL_DEPLOY_HOOK_PATH` | `api.vercel.com` | `job_id`, `job_state` |
-| **Cloudflare Deploy** | `/gitslice/automations/cloudflare-deploy@v2.0.0` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com`, `registry.npmjs.org` | `version_id`, `deployment_url` |
-| **Forbid Dependencies** | `/gitslice/automations/forbid-deps` | _(none)_ | _(none)_ | `violations_count`, `checked_files`, `skipped_files`, `truncated`, `status` |
-| **SCIP Code Intelligence (Go)** | `/gitslice/automations/codeintel-scip` | _(none — automatic per-run token)_ | `proxy.golang.org`, `sum.golang.org`, `storage.googleapis.com` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count` |
-| **SCIP Code Intelligence (TypeScript/JS)** | `/gitslice/automations/codeintel-scip-ts` | _(none — automatic per-run token)_ | `registry.npmjs.org` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count` |
+| **Slack Notify** | `//gitslice/automations/slack-notify@v2.0.0` | `SLACK_WEBHOOK_PATH` | `hooks.slack.com` | `delivered` |
+| **GitHub Actions Dispatch** | `//gitslice/automations/github-dispatch@v2.0.0` | `GITHUB_TOKEN` | `api.github.com` | `dispatched_url`, `mode` |
+| **GitHub Actions CI Bridge** | `//gitslice/automations/github-actions-ci@v2.0.0` | `GITHUB_TOKEN` | `api.github.com` | `git_sha`, `repo`, `ref`, `outcome`, `total_checks`, `failed_checks` |
+| **Validate Config** | `//gitslice/automations/validate-config@v2.0.0` | _(none)_ | `gitslice.io`, `api.gitslice.io` | `gs_version`, `severity`, `target` |
+| **Linear Issue Sync** | `//gitslice/automations/linear-sync@v2.0.0` | `LINEAR_API_KEY` | `api.linear.app` | `issue_keys`, `issue_urls`, `synced_count` |
+| **Vercel Deploy** | `//gitslice/automations/vercel-deploy@v2.0.0` | `VERCEL_DEPLOY_HOOK_PATH` | `api.vercel.com` | `job_id`, `job_state` |
+| **Cloudflare Deploy** | `//gitslice/automations/cloudflare-deploy@v2.0.0` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com`, `registry.npmjs.org` | `version_id`, `deployment_url` |
+| **Forbid Dependencies** | `//gitslice/automations/forbid-deps` | _(none)_ | _(none)_ | `violations_count`, `checked_files`, `skipped_files`, `truncated`, `status` |
+| **SCIP Code Intelligence (Go)** | `//gitslice/automations/codeintel-scip` | _(none — automatic per-run token)_ | `proxy.golang.org`, `sum.golang.org`, `storage.googleapis.com` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count` |
+| **SCIP Code Intelligence (TypeScript/JS)** | `//gitslice/automations/codeintel-scip-ts` | _(none — automatic per-run token)_ | `registry.npmjs.org` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count` |
 
 Inspect any template's full input schema, secrets, network hosts, and available
 tags from the CLI:
 
 ```bash
-gs auto inspect /gitslice/automations/slack-notify@v2.0.0
+gs auto inspect //gitslice/automations/slack-notify@v2.0.0
 ```
 
 ---
@@ -42,7 +42,7 @@ Store the path portion after `https://hooks.slack.com/services/` (for example
 `SLACK_WEBHOOK_PATH` (or map your own secret name in `secrets:`):
 
 ```yaml
-# /acme/app/.gitslice/automations.yaml
+# //acme/app/.gitslice/automations.yaml
 version: 1
 automations:
   notify-landings:
@@ -50,7 +50,7 @@ automations:
     secrets: [SLACK_WEBHOOK_PATH]
     network: [hooks.slack.com]
     action:
-      uses: /gitslice/automations/slack-notify@v2.0.0
+      uses: //gitslice/automations/slack-notify@v2.0.0
       with:
         status: success
         include_files: true
@@ -69,7 +69,7 @@ automations:
     secrets: [GITHUB_TOKEN]
     network: [api.github.com]
     action:
-      uses: /gitslice/automations/github-dispatch@v2.0.0
+      uses: //gitslice/automations/github-dispatch@v2.0.0
       with:
         owner: acme
         repo: app-mirror
@@ -93,7 +93,7 @@ automations:
       GITHUB_TOKEN: GITHUB_MIRROR_TOKEN
     network: [api.github.com]
     action:
-      uses: /gitslice/automations/github-actions-ci@v2.0.0
+      uses: //gitslice/automations/github-actions-ci@v2.0.0
       with:
         check_name: github-ci
         # checks: "test,lint"
@@ -111,7 +111,7 @@ automations:
     paths: ["**/.gitslice/*.yaml"]
     network: [gitslice.io, api.gitslice.io]
     action:
-      uses: /gitslice/automations/validate-config@v2.0.0
+      uses: //gitslice/automations/validate-config@v2.0.0
       with:
         severity: error
         target: local
@@ -131,7 +131,7 @@ automations:
     secrets: [LINEAR_API_KEY]
     network: [api.linear.app]
     action:
-      uses: /gitslice/automations/linear-sync@v2.0.0
+      uses: //gitslice/automations/linear-sync@v2.0.0
       with:
         team_prefix: ENG
         target_state: Done
@@ -151,7 +151,7 @@ automations:
     secrets: [VERCEL_DEPLOY_HOOK_PATH]
     network: [api.vercel.com]
     action:
-      uses: /gitslice/automations/vercel-deploy@v2.0.0
+      uses: //gitslice/automations/vercel-deploy@v2.0.0
       with:
         project_url: https://app.acme.com
 ```
@@ -169,7 +169,7 @@ automations:
     secrets: [CLOUDFLARE_API_TOKEN]
     network: [api.cloudflare.com, registry.npmjs.org, api.acme.com]
     action:
-      uses: /gitslice/automations/cloudflare-deploy@v2.0.0
+      uses: //gitslice/automations/cloudflare-deploy@v2.0.0
       with:
         account_id: "0123456789abcdef0123456789abcdef"
         directory: worker
@@ -186,10 +186,10 @@ TypeScript/JavaScript, Python, Rust, and module manifests (`go.mod`,
 Worker with inline line annotations. Canonical repo directories in `forbid`
 automatically resolve Go module paths, npm package names, and Cargo crate names
 from their nearest enclosing manifest (including subdirectories such as
-`/acme/server/postgres`):
+`//acme/server/postgres`):
 
 ```yaml
-# /acme/.gitslice/automations.yaml
+# //acme/.gitslice/automations.yaml
 version: 1
 automations:
   forbid-server-from-cli:
@@ -197,12 +197,12 @@ automations:
     paths: ["cli/**", "client/**"]
     checks: [forbid-deps]
     action:
-      uses: /gitslice/automations/forbid-deps
+      uses: //gitslice/automations/forbid-deps
       with:
         from: "cli/**, client/**"
         forbid: |
-          /acme/server
-          /acme/vfs
+          //acme/server
+          //acme/vfs
         allow: "**/testdata/**"
         check_name: forbid-deps
         reason: "CLI and client packages must remain decoupled from server internals"
@@ -217,7 +217,7 @@ to Gitslice CodeIntelService with **zero user tokens or folder secrets**—every
 automation run authenticates automatically over its scoped run bridge:
 
 ```yaml
-# /acme/app/.gitslice/automations.yaml
+# //acme/app/.gitslice/automations.yaml
 version: 1
 automations:
   codeintel-go:
@@ -225,14 +225,14 @@ automations:
     paths: ["**/*.go", "**/go.mod", "**/go.sum"]
     network: [proxy.golang.org, sum.golang.org, storage.googleapis.com]
     action:
-      uses: /gitslice/automations/codeintel-scip
+      uses: //gitslice/automations/codeintel-scip
 ```
 
 For TypeScript/JavaScript projects, use `codeintel-scip-ts` (curated Node.js 22
 container):
 
 ```yaml
-# /acme/web/.gitslice/automations.yaml
+# //acme/web/.gitslice/automations.yaml
 version: 1
 automations:
   codeintel-ts:
@@ -240,7 +240,7 @@ automations:
     paths: ["**/*.ts", "**/*.tsx", "package.json", "tsconfig.json"]
     network: [registry.npmjs.org]
     action:
-      uses: /gitslice/automations/codeintel-scip-ts
+      uses: //gitslice/automations/codeintel-scip-ts
       with:
         install_command: "pnpm install --frozen-lockfile"
 ```

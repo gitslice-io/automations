@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# First-party reusable automation: /gitslice/automations/codeintel-scip
-# (also shared by /gitslice/automations/codeintel-scip-ts)
+# First-party reusable automation: //gitslice/automations/codeintel-scip
+# (also shared by //gitslice/automations/codeintel-scip-ts)
 #
 # Generates a Sourcegraph SCIP code intelligence index (Go, TypeScript/JS,
 # Python, Rust, or custom command) and uploads it to Gitslice CodeIntelService
@@ -33,7 +33,7 @@ case "$INDEXER" in
 esac
 
 if [ -n "$SLICE" ] && [[ ! "$SLICE" =~ ^[A-Za-z0-9_-]+[/:][A-Za-z0-9_-]+$ ]]; then
-  echo "invalid slice reference: $SLICE (expected account/slice or account:slice)" >&2
+  echo "invalid slice reference: $SLICE (expected account/slice)" >&2
   exit 2
 fi
 
@@ -169,7 +169,7 @@ RESOLVED_INDEXER_NAME=""
 case "$INDEXER" in
   go)
     if ! command -v go >/dev/null 2>&1; then
-      echo "go toolchain not found in PATH (use /gitslice/automations/codeintel-scip with runtime: go)" >&2
+      echo "go toolchain not found in PATH (use //gitslice/automations/codeintel-scip with runtime: go)" >&2
       exit 1
     fi
     RESOLVED_INDEXER_NAME="scip-go"
@@ -529,7 +529,7 @@ GOMERGE
 
   typescript)
     if ! command -v node >/dev/null 2>&1 || { ! command -v npm >/dev/null 2>&1 && ! command -v npx >/dev/null 2>&1; }; then
-      echo "node/npm/npx not found in PATH (use /gitslice/automations/codeintel-scip-ts with runtime: node)" >&2
+      echo "node/npm/npx not found in PATH (use //gitslice/automations/codeintel-scip-ts with runtime: node)" >&2
       exit 1
     fi
     RESOLVED_INDEXER_NAME="scip-typescript"
