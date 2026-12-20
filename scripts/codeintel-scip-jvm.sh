@@ -355,22 +355,40 @@ try:
 except Exception:
     emit({"mode": "full", "reason": "could not parse latest index JSON"})
 
-base_index = payload.get("index") if isinstance(payload, dict) else None
-if not payload.get("found") or not isinstance(base_index, dict) or not base_index.get("id"):
+if not isinstance(payload, dict):
+    emit({"mode": "full", "reason": "unexpected latest index JSON shape"})
+
+base_index = payload.get("index")
+if payload.get("found") is False or not isinstance(base_index, dict) or not base_index.get("id"):
     emit({"mode": "full", "reason": "no previous SCIP index for JVM/Gradle project"})
 
-base_commit = (base_index.get("commit_id") or "").strip()
-target_commit = (payload.get("target_commit_id") or "").strip()
+diff_obj = payload.get("diff") if isinstance(payload.get("diff"), dict) else None
+base_commit = (base_index.get("commit_id") or (diff_obj.get("base_commit_id") if diff_obj else "") or "").strip()
+target_commit = ((diff_obj.get("head_commit_id") if diff_obj else "") or payload.get("target_commit_id") or "").strip()
 if base_commit and target_commit and base_commit == target_commit:
     emit({"mode": "noop", "reason": f"index {base_index['id']} already covers {target_commit[:12]}"})
 
-if not payload.get("diff_available"):
-    emit({"mode": "full", "reason": "server did not return changed/deleted path diff"})
+if diff_obj is not None:
+    if diff_obj.get("truncated"):
+        emit({"mode": "full", "reason": "server diff truncated; falling back to full index"})
+    changed_paths = diff_obj.get("changed_paths")
+    deleted_paths = diff_obj.get("deleted_paths")
+    api_changed_raw = diff_obj.get("api_changed_paths")
+    api_unchanged_raw = diff_obj.get("api_unchanged_paths")
+else:
+    if not payload.get("diff_available"):
+        emit({"mode": "full", "reason": "server did not return changed/deleted path diff"})
+    if payload.get("truncated"):
+        emit({"mode": "full", "reason": "server diff truncated; falling back to full index"})
+    changed_paths = payload.get("changed_paths")
+    deleted_paths = payload.get("deleted_paths")
+    api_changed_raw = payload.get("api_changed_paths")
+    api_unchanged_raw = payload.get("api_unchanged_paths")
 
-changed_paths = payload.get("changed_paths") or []
-deleted_paths = payload.get("deleted_paths") or []
 if not isinstance(changed_paths, list) or not isinstance(deleted_paths, list):
     emit({"mode": "full", "reason": "unexpected diff payload shape"})
+
+has_early_cutoff = isinstance(api_changed_raw, list) and isinstance(api_unchanged_raw, list)
 
 if not modules or tasks_override:
     emit({"mode": "full", "reason": "single-module build or custom gradle_tasks override"})
@@ -389,7 +407,7 @@ def strip_prefix(raw):
 
 def is_root_build_file(rel):
     return (
-        rel in ("build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle", "gradle.properties", "version.txt")
+        rel in ("build.gradle.kts", "build.gradle", "settings.gradle.kts", "settings.gradle", "gradle.properties", "libs.versions.toml", "version.txt")
         or rel.startswith("gradle/")
     )
 
@@ -405,7 +423,21 @@ def find_owner_module(rel):
             return mod
     return None
 
+api_changed_set = set()
+api_unchanged_set = set()
+if has_early_cutoff:
+    for raw in api_changed_raw:
+        rel = strip_prefix(raw)
+        if rel is not None and rel:
+            api_changed_set.add(rel)
+    for raw in api_unchanged_raw:
+        rel = strip_prefix(raw)
+        if rel is not None and rel:
+            api_unchanged_set.add(rel)
+
 dirty = set()
+expand_dirty = set()
+deleted_code_owners = set()
 delete_list = []
 
 for raw in changed_paths:
@@ -420,6 +452,9 @@ for raw in changed_paths:
     if not owner:
         emit({"mode": "full", "reason": f"unmapped JVM/Gradle file changed: {rel}"})
     dirty.add(owner)
+    is_api_unchanged = has_early_cutoff and is_code_ext(rel) and (rel in api_unchanged_set) and (rel not in api_changed_set)
+    if not is_api_unchanged:
+        expand_dirty.add(owner)
 
 for raw in deleted_paths:
     rel = strip_prefix(raw)
@@ -429,10 +464,14 @@ for raw in deleted_paths:
         emit({"mode": "full", "reason": f"root Gradle config deleted: {rel}"})
     if is_code_ext(rel):
         delete_list.append(rel)
+        owner = find_owner_module(rel)
+        if owner:
+            deleted_code_owners.add(owner)
     elif is_relevant_module_file(rel):
         owner = find_owner_module(rel)
         if owner:
             dirty.add(owner)
+            expand_dirty.add(owner)
 
 if not dirty and not delete_list:
     emit({"mode": "noop", "reason": "no JVM/Kotlin/Gradle files changed since base index"})
@@ -445,14 +484,30 @@ if not dirty and delete_list:
         "reason": f"deleting {len(set(delete_list))} removed file(s) from base index {base_index['id']}",
     })
 
+for owner in deleted_code_owners:
+    dirty.add(owner)
+    expand_dirty.add(owner)
+
 affected = set(dirty)
-queue = list(dirty)
+queue = list(expand_dirty)
 while queue:
     cur = queue.pop(0)
     for dep in reverse_deps.get(cur, ()):
         if dep not in affected:
             affected.add(dep)
             queue.append(dep)
+
+skipped_dependents = 0
+if has_early_cutoff and len(expand_dirty) < len(dirty):
+    without_cutoff = set(dirty)
+    q_all = list(dirty)
+    while q_all:
+        cur = q_all.pop(0)
+        for dep in reverse_deps.get(cur, ()):
+            if dep not in without_cutoff:
+                without_cutoff.add(dep)
+                q_all.append(dep)
+    skipped_dependents = sum(1 for dep in without_cutoff if dep not in affected)
 
 if len(affected) > max_delta:
     emit({
@@ -481,13 +536,18 @@ for mod in sorted(affected):
     else:
         emit({"mode": "full", "reason": f"unknown Gradle module plugin type for {mod}"})
 
+sorted_affected = sorted(affected)
+reason = f"incremental delta on {len(affected)}/{len(modules)} Gradle module(s) ({', '.join(sorted_affected)}) atop {base_index['id']}"
+if skipped_dependents > 0:
+    reason += f"; {len(dirty)} changed module(s), early-cutoff skipped {skipped_dependents} downstream dependent(s)"
+
 emit({
     "mode": "delta",
     "base_index_id": base_index["id"],
-    "affected_modules": sorted(affected),
+    "affected_modules": sorted_affected,
     "tasks": tasks,
     "delete_paths": sorted(set(delete_list)),
-    "reason": f"incremental delta on {len(affected)}/{len(modules)} Gradle module(s) ({', '.join(sorted(affected))}) atop {base_index['id']}",
+    "reason": reason,
 })
 PY
 

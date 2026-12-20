@@ -1830,6 +1830,390 @@ printf 'fake-jvm-scip' > "$out"
   }
 });
 
+test("codeintel-scip.sh supports CodeIntel v3 early-cutoff diff classification (api_changed_paths / api_unchanged_paths)", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-ts-cutoff-"));
+  const cacheDir = join(dir, "tool-cache");
+  const bridgeReqs = [];
+  let latestResponse = null;
+
+  const bridgeServer = await startMockHttpServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      bridgeReqs.push({
+        method: req.method,
+        path: url.pathname,
+        query: Object.fromEntries(url.searchParams.entries()),
+        deletePaths: url.searchParams.getAll("delete_path"),
+        bytes: Buffer.concat(chunks).length,
+      });
+      if (req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(latestResponse));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "ci_ts_v3_new",
+          slice: "acme/mono",
+          commit_id: "sha256:new",
+          indexer_name: "scip-typescript",
+          document_count: 10,
+          symbol_count: 50,
+          occurrence_count: 200,
+        }),
+      );
+    });
+  });
+
+  try {
+    mkdirSync(join(dir, "packages", "core"), { recursive: true });
+    mkdirSync(join(dir, "apps", "web"), { recursive: true });
+    mkdirSync(join(dir, "apps", "mobile"), { recursive: true });
+    mkdirSync(join(dir, "apps", "admin"), { recursive: true });
+    writeFileSync(join(dir, "pnpm-workspace.yaml"), "packages:\n  - 'packages/*'\n  - 'apps/*'\n");
+    writeFileSync(join(dir, "packages", "core", "package.json"), JSON.stringify({ name: "@acme/core" }));
+    writeFileSync(join(dir, "packages", "core", "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }));
+    writeFileSync(join(dir, "apps", "web", "package.json"), JSON.stringify({ name: "@acme/web", dependencies: { "@acme/core": "workspace:*" } }));
+    writeFileSync(join(dir, "apps", "web", "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }));
+    writeFileSync(join(dir, "apps", "mobile", "package.json"), JSON.stringify({ name: "@acme/mobile", dependencies: { "@acme/web": "workspace:*" } }));
+    writeFileSync(join(dir, "apps", "mobile", "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }));
+    writeFileSync(join(dir, "apps", "admin", "package.json"), JSON.stringify({ name: "@acme/admin" }));
+    writeFileSync(join(dir, "apps", "admin", "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }));
+
+    const fakePkg = join(cacheDir, "node_modules", "@sourcegraph", "scip-typescript", "dist", "src");
+    mkdirSync(fakePkg, { recursive: true });
+    const callLog = join(dir, "ts-calls.log");
+    writeFileSync(join(cacheDir, ".version"), "0.6.2\n");
+    writeFileSync(
+      join(fakePkg, "main.js"),
+      `const fs = require("node:fs");
+const args = process.argv.slice(2);
+const outIdx = args.indexOf("--output");
+const outFile = args[outIdx + 1];
+const cfgs = args.filter((a) => a.endsWith(".json"));
+fs.appendFileSync(${JSON.stringify(callLog)}, JSON.stringify(cfgs) + "\\n");
+fs.writeFileSync(outFile, Buffer.from("fake-scip-bytes"));
+`,
+    );
+
+    const baseEnv = {
+      ...process.env,
+      GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+      INPUT_INDEXER: "typescript",
+      INPUT_SLICE: "acme/mono",
+      INPUT_INDEXER_VERSION: "0.6.2",
+      INPUT_EXCLUDE_TESTS: "true",
+      CODEINTEL_TS_CACHE_DIR: cacheDir,
+    };
+
+    // 1. Body-only edit (api_unchanged_paths): indexes ONLY packages/core and skips dependents apps/web & apps/mobile.
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = {
+      index: { id: "ci_base_v3", commit_id: "c1" },
+      diff: {
+        base_commit_id: "c1",
+        head_commit_id: "c2",
+        changed_paths: ["packages/core/src/a.ts"],
+        deleted_paths: [],
+        api_changed_paths: [],
+        api_unchanged_paths: ["packages/core/src/a.ts"],
+        truncated: false,
+      },
+    };
+    const bodyOnlyRes = await runBashAsync(codeintelScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(bodyOnlyRes.status, 0, bodyOnlyRes.stderr + bodyOnlyRes.stdout);
+    assert.match(bodyOnlyRes.stdout, /mode=delta/);
+    assert.match(bodyOnlyRes.stdout, /1 changed package\(s\), early-cutoff skipped 2 downstream dependent\(s\)/);
+    assert.deepEqual(JSON.parse(readFileSync(callLog, "utf8").trim()), ["packages/core/tsconfig.codeintel.json"]);
+    assert.equal(bridgeReqs[1].query.base_index_id, "ci_base_v3");
+
+    // 2. API-changed edit (api_changed_paths): indexes packages/core AND transitive dependents apps/web & apps/mobile (not apps/admin).
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = {
+      index: { id: "ci_base_v3", commit_id: "c1" },
+      diff: {
+        base_commit_id: "c1",
+        head_commit_id: "c3",
+        changed_paths: ["packages/core/src/a.ts"],
+        deleted_paths: [],
+        api_changed_paths: ["packages/core/src/a.ts"],
+        api_unchanged_paths: [],
+        truncated: false,
+      },
+    };
+    const apiChangedRes = await runBashAsync(codeintelScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(apiChangedRes.status, 0, apiChangedRes.stderr + apiChangedRes.stdout);
+    assert.match(apiChangedRes.stdout, /mode=delta/);
+    assert.doesNotMatch(apiChangedRes.stdout, /early-cutoff skipped/);
+    assert.deepEqual(JSON.parse(readFileSync(callLog, "utf8").trim()), [
+      "apps/mobile/tsconfig.codeintel.json",
+      "apps/web/tsconfig.codeintel.json",
+      "packages/core/tsconfig.codeintel.json",
+    ]);
+    assert.equal(bridgeReqs[1].query.base_index_id, "ci_base_v3");
+
+    // 3. Defense in depth: root config file still triggers full rebuild even if listed in api_unchanged_paths.
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = {
+      index: { id: "ci_base_v3", commit_id: "c1" },
+      diff: {
+        base_commit_id: "c1",
+        head_commit_id: "c4",
+        changed_paths: ["package.json"],
+        deleted_paths: [],
+        api_changed_paths: [],
+        api_unchanged_paths: ["package.json"],
+        truncated: false,
+      },
+    };
+    const rootCfgRes = await runBashAsync(codeintelScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(rootCfgRes.status, 0, rootCfgRes.stderr + rootCfgRes.stdout);
+    assert.match(rootCfgRes.stdout, /mode=full/);
+    assert.equal(JSON.parse(readFileSync(callLog, "utf8").trim()).length, 4);
+    assert.equal(bridgeReqs[1].query.base_index_id, undefined);
+
+    // 4. Older server omitting api_changed_paths / api_unchanged_paths still expands reverse dependents.
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = {
+      index: { id: "ci_base_v3", commit_id: "c1" },
+      diff: {
+        base_commit_id: "c1",
+        head_commit_id: "c5",
+        changed_paths: ["packages/core/src/a.ts"],
+        deleted_paths: [],
+        truncated: false,
+      },
+    };
+    const legacyRes = await runBashAsync(codeintelScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(legacyRes.status, 0, legacyRes.stderr + legacyRes.stdout);
+    assert.match(legacyRes.stdout, /mode=delta/);
+    assert.deepEqual(JSON.parse(readFileSync(callLog, "utf8").trim()), [
+      "apps/mobile/tsconfig.codeintel.json",
+      "apps/web/tsconfig.codeintel.json",
+      "packages/core/tsconfig.codeintel.json",
+    ]);
+
+    // 5. Deleted file in packages/core alongside body-only edit expands reverse dependents.
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = {
+      index: { id: "ci_base_v3", commit_id: "c1" },
+      diff: {
+        base_commit_id: "c1",
+        head_commit_id: "c6",
+        changed_paths: ["packages/core/src/a.ts"],
+        deleted_paths: ["packages/core/src/old.ts"],
+        api_changed_paths: [],
+        api_unchanged_paths: ["packages/core/src/a.ts"],
+        truncated: false,
+      },
+    };
+    const delMixedRes = await runBashAsync(codeintelScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(delMixedRes.status, 0, delMixedRes.stderr + delMixedRes.stdout);
+    assert.match(delMixedRes.stdout, /mode=delta/);
+    assert.deepEqual(JSON.parse(readFileSync(callLog, "utf8").trim()), [
+      "apps/mobile/tsconfig.codeintel.json",
+      "apps/web/tsconfig.codeintel.json",
+      "packages/core/tsconfig.codeintel.json",
+    ]);
+    assert.deepEqual(bridgeReqs[1].deletePaths, ["packages/core/src/old.ts"]);
+  } finally {
+    await bridgeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("codeintel-scip-jvm.sh supports CodeIntel v3 early-cutoff diff classification (api_changed_paths / api_unchanged_paths)", async () => {
+  const jvmScriptPath = join(process.cwd(), "scripts", "codeintel-scip-jvm.sh");
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-jvm-cutoff-"));
+  const bridgeReqs = [];
+  let latestResponse = null;
+
+  const bridgeServer = await startMockHttpServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      bridgeReqs.push({
+        method: req.method,
+        path: url.pathname,
+        query: Object.fromEntries(url.searchParams.entries()),
+        deletePaths: url.searchParams.getAll("delete_path"),
+        bytes: Buffer.concat(chunks).length,
+      });
+      if (req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(latestResponse));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "ci_jvm_v3_new",
+          slice: "acme/app",
+          commit_id: "sha256:new",
+          indexer_name: "scip-java",
+          document_count: 42,
+          symbol_count: 400,
+          occurrence_count: 1500,
+        }),
+      );
+    });
+  });
+
+  try {
+    mkdirSync(join(dir, "core", "model"), { recursive: true });
+    mkdirSync(join(dir, "feature", "chat"), { recursive: true });
+    mkdirSync(join(dir, "feature", "profile"), { recursive: true });
+    mkdirSync(join(dir, "app"), { recursive: true });
+    writeFileSync(
+      join(dir, "settings.gradle.kts"),
+      'include(":core:model")\ninclude(":feature:chat")\ninclude(":feature:profile")\ninclude(":app")\n',
+    );
+    writeFileSync(join(dir, "core", "model", "build.gradle.kts"), 'plugins { alias(libs.plugins.kotlin.jvm) }\n');
+    writeFileSync(
+      join(dir, "feature", "chat", "build.gradle.kts"),
+      'plugins { alias(libs.plugins.android.library) }\ndependencies { implementation(project(":core:model")) }\n',
+    );
+    writeFileSync(join(dir, "feature", "profile", "build.gradle.kts"), 'plugins { alias(libs.plugins.android.library) }\n');
+    writeFileSync(
+      join(dir, "app", "build.gradle.kts"),
+      'plugins { alias(libs.plugins.android.application) }\ndependencies { implementation(project(":feature:chat")) }\n',
+    );
+
+    const fakeScipJava = join(dir, "fake-scip-java");
+    const callLog = join(dir, "jvm-calls.log");
+    writeFileSync(
+      fakeScipJava,
+      `#!/usr/bin/env bash
+set -euo pipefail
+out=""
+args=("$@")
+for ((i=0; i<\${#args[@]}; i++)); do
+  if [ "\${args[$i]}" = "--output" ]; then
+    out="\${args[$((i+1))]}"
+  fi
+done
+echo "$*" >> ${JSON.stringify(callLog)}
+printf 'fake-jvm-scip' > "$out"
+`,
+    );
+    chmodSync(fakeScipJava, 0o755);
+
+    const baseEnv = {
+      ...process.env,
+      GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+      INPUT_SLICE: "acme/app",
+      INPUT_USE_LOCAL_CACHES: "false",
+      CODEINTEL_SCIP_JAVA_BIN: fakeScipJava,
+    };
+
+    // 1. Body-only edit in :core:model indexes ONLY :core:model and skips dependents :feature:chat & :app.
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = {
+      index: { id: "ci_base_jvm_v3", commit_id: "c1" },
+      diff: {
+        base_commit_id: "c1",
+        head_commit_id: "c2",
+        changed_paths: ["core/model/src/User.kt"],
+        deleted_paths: [],
+        api_changed_paths: [],
+        api_unchanged_paths: ["core/model/src/User.kt"],
+        truncated: false,
+      },
+    };
+    const bodyOnlyRes = await runBashAsync(jvmScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(bodyOnlyRes.status, 0, bodyOnlyRes.stderr + bodyOnlyRes.stdout);
+    assert.match(bodyOnlyRes.stdout, /mode=delta/);
+    assert.match(bodyOnlyRes.stdout, /1 changed module\(s\), early-cutoff skipped 2 downstream dependent\(s\)/);
+    const bodyInvoked = readFileSync(callLog, "utf8").trim();
+    assert.match(bodyInvoked, /:core:model:compileKotlin/);
+    assert.doesNotMatch(bodyInvoked, /:feature:chat:/);
+    assert.doesNotMatch(bodyInvoked, /:app:/);
+    assert.doesNotMatch(bodyInvoked, /:feature:profile:/);
+    assert.equal(bridgeReqs[1].query.base_index_id, "ci_base_jvm_v3");
+
+    // 2. API-changed edit in :core:model expands transitively to :feature:chat and :app (not :feature:profile).
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = {
+      index: { id: "ci_base_jvm_v3", commit_id: "c1" },
+      diff: {
+        base_commit_id: "c1",
+        head_commit_id: "c3",
+        changed_paths: ["core/model/src/User.kt"],
+        deleted_paths: [],
+        api_changed_paths: ["core/model/src/User.kt"],
+        api_unchanged_paths: [],
+        truncated: false,
+      },
+    };
+    const apiChangedRes = await runBashAsync(jvmScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(apiChangedRes.status, 0, apiChangedRes.stderr + apiChangedRes.stdout);
+    assert.match(apiChangedRes.stdout, /mode=delta/);
+    assert.doesNotMatch(apiChangedRes.stdout, /early-cutoff skipped/);
+    const apiInvoked = readFileSync(callLog, "utf8").trim();
+    assert.match(apiInvoked, /:core:model:compileKotlin/);
+    assert.match(apiInvoked, /:feature:chat:compileDebugKotlin/);
+    assert.match(apiInvoked, /:app:compileDebugKotlin/);
+    assert.doesNotMatch(apiInvoked, /:feature:profile:/);
+    assert.equal(bridgeReqs[1].query.base_index_id, "ci_base_jvm_v3");
+
+    // 3. Defense in depth: root Gradle config triggers full rebuild even if listed in api_unchanged_paths.
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = {
+      index: { id: "ci_base_jvm_v3", commit_id: "c1" },
+      diff: {
+        base_commit_id: "c1",
+        head_commit_id: "c4",
+        changed_paths: ["gradle/libs.versions.toml"],
+        deleted_paths: [],
+        api_changed_paths: [],
+        api_unchanged_paths: ["gradle/libs.versions.toml"],
+        truncated: false,
+      },
+    };
+    const rootCfgRes = await runBashAsync(jvmScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(rootCfgRes.status, 0, rootCfgRes.stderr + rootCfgRes.stdout);
+    assert.match(rootCfgRes.stdout, /mode=full/);
+    assert.equal(bridgeReqs[1].query.base_index_id, undefined);
+
+    // 4. Older server omitting api_changed_paths / api_unchanged_paths expands reverse dependents as before.
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = {
+      index: { id: "ci_base_jvm_v3", commit_id: "c1" },
+      diff: {
+        base_commit_id: "c1",
+        head_commit_id: "c5",
+        changed_paths: ["core/model/src/User.kt"],
+        deleted_paths: [],
+        truncated: false,
+      },
+    };
+    const legacyRes = await runBashAsync(jvmScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(legacyRes.status, 0, legacyRes.stderr + legacyRes.stdout);
+    assert.match(legacyRes.stdout, /mode=delta/);
+    const legacyInvoked = readFileSync(callLog, "utf8").trim();
+    assert.match(legacyInvoked, /:core:model:compileKotlin/);
+    assert.match(legacyInvoked, /:feature:chat:compileDebugKotlin/);
+    assert.match(legacyInvoked, /:app:compileDebugKotlin/);
+    assert.doesNotMatch(legacyInvoked, /:feature:profile:/);
+  } finally {
+    await bridgeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 
 

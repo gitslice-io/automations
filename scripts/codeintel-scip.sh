@@ -459,16 +459,37 @@ try {
   emit({ mode: "full", reason: "could not parse latest index JSON" });
 }
 
-const baseIndex = payload && payload.index;
-if (!payload || !payload.found || !baseIndex || !baseIndex.id) {
+const baseIndex = payload && typeof payload === "object" ? payload.index : null;
+if (!payload || typeof payload !== "object" || payload.found === false || !baseIndex || typeof baseIndex !== "object" || !baseIndex.id) {
   emit({ mode: "full", reason: "no previous SCIP index for TypeScript workspace" });
 }
-if (baseIndex.commit_id && payload.target_commit_id && baseIndex.commit_id === payload.target_commit_id) {
-  emit({ mode: "noop", reason: `index ${baseIndex.id} already covers ${String(payload.target_commit_id).slice(0, 12)}` });
+const diffObj = payload.diff && typeof payload.diff === "object" ? payload.diff : null;
+const baseCommit = String(baseIndex.commit_id || (diffObj && diffObj.base_commit_id) || "").trim();
+const targetCommit = String((diffObj && diffObj.head_commit_id) || payload.target_commit_id || "").trim();
+if (baseCommit && targetCommit && baseCommit === targetCommit) {
+  emit({ mode: "noop", reason: `index ${baseIndex.id} already covers ${targetCommit.slice(0, 12)}` });
 }
-if (!payload.diff_available || !Array.isArray(payload.changed_paths) || !Array.isArray(payload.deleted_paths)) {
-  emit({ mode: "full", reason: "server did not return changed/deleted path diff" });
+if (diffObj) {
+  if (diffObj.truncated) {
+    emit({ mode: "full", reason: "server diff truncated; falling back to full index" });
+  }
+  if (!Array.isArray(diffObj.changed_paths) || !Array.isArray(diffObj.deleted_paths)) {
+    emit({ mode: "full", reason: "server did not return changed/deleted path diff" });
+  }
+} else {
+  if (!payload.diff_available || !Array.isArray(payload.changed_paths) || !Array.isArray(payload.deleted_paths)) {
+    emit({ mode: "full", reason: "server did not return changed/deleted path diff" });
+  }
+  if (payload.truncated) {
+    emit({ mode: "full", reason: "server diff truncated; falling back to full index" });
+  }
 }
+
+const changedPaths = diffObj ? diffObj.changed_paths : payload.changed_paths;
+const deletedPaths = diffObj ? diffObj.deleted_paths : payload.deleted_paths;
+const apiChangedRaw = diffObj ? diffObj.api_changed_paths : payload.api_changed_paths;
+const apiUnchangedRaw = diffObj ? diffObj.api_unchanged_paths : payload.api_unchanged_paths;
+const hasEarlyCutoff = Array.isArray(apiChangedRaw) && Array.isArray(apiUnchangedRaw);
 
 const nameToDir = new Map();
 const pkgDeps = new Map();
@@ -529,10 +550,25 @@ function findOwner(rel) {
   return null;
 }
 
+const apiChangedSet = new Set();
+const apiUnchangedSet = new Set();
+if (hasEarlyCutoff) {
+  for (const raw of apiChangedRaw) {
+    const rel = stripPrefix(raw);
+    if (rel !== null && rel) apiChangedSet.add(rel);
+  }
+  for (const raw of apiUnchangedRaw) {
+    const rel = stripPrefix(raw);
+    if (rel !== null && rel) apiUnchangedSet.add(rel);
+  }
+}
+
 const dirty = new Set();
+const expandDirty = new Set();
+const deletedCodeOwners = new Set();
 const deleteList = [];
 
-for (const raw of payload.changed_paths) {
+for (const raw of changedPaths) {
   const rel = stripPrefix(raw);
   if (rel === null || !rel) continue;
   if (isRootConfig(rel)) emit({ mode: "full", reason: `root workspace config changed: ${rel}` });
@@ -540,17 +576,26 @@ for (const raw of payload.changed_paths) {
   const owner = findOwner(rel);
   if (!owner) emit({ mode: "full", reason: `unmapped TypeScript file changed: ${rel}` });
   dirty.add(owner);
+  const isApiUnchanged = hasEarlyCutoff && isCodeExt(rel) && apiUnchangedSet.has(rel) && !apiChangedSet.has(rel);
+  if (!isApiUnchanged) {
+    expandDirty.add(owner);
+  }
 }
 
-for (const raw of payload.deleted_paths) {
+for (const raw of deletedPaths) {
   const rel = stripPrefix(raw);
   if (rel === null || !rel) continue;
   if (isRootConfig(rel)) emit({ mode: "full", reason: `root workspace config deleted: ${rel}` });
   if (isCodeExt(rel)) {
     deleteList.push(rel);
+    const owner = findOwner(rel);
+    if (owner) deletedCodeOwners.add(owner);
   } else if (isRelevant(rel)) {
     const owner = findOwner(rel);
-    if (owner) dirty.add(owner);
+    if (owner) {
+      dirty.add(owner);
+      expandDirty.add(owner);
+    }
   }
 }
 
@@ -566,8 +611,13 @@ if (dirty.size === 0 && deleteList.length > 0) {
   });
 }
 
+for (const owner of deletedCodeOwners) {
+  dirty.add(owner);
+  expandDirty.add(owner);
+}
+
 const affected = new Set(dirty);
-const queue = Array.from(dirty);
+const queue = Array.from(expandDirty);
 while (queue.length > 0) {
   const cur = queue.shift();
   for (const dep of reverseDeps.get(cur) || []) {
@@ -578,16 +628,40 @@ while (queue.length > 0) {
   }
 }
 
+let skippedDependents = 0;
+if (hasEarlyCutoff && expandDirty.size < dirty.size) {
+  const withoutCutoff = new Set(dirty);
+  const qAll = Array.from(dirty);
+  while (qAll.length > 0) {
+    const cur = qAll.shift();
+    for (const dep of reverseDeps.get(cur) || []) {
+      if (!withoutCutoff.has(dep)) {
+        withoutCutoff.add(dep);
+        qAll.push(dep);
+      }
+    }
+  }
+  for (const dep of withoutCutoff) {
+    if (!affected.has(dep)) skippedDependents++;
+  }
+}
+
 if (affected.size > maxDelta) {
   emit({ mode: "full", reason: `${affected.size} affected workspaces exceed delta threshold (${maxDelta})` });
+}
+
+const sortedAffected = Array.from(affected).sort();
+let reason = `incremental delta on ${affected.size}/${wsDirs.length} workspace(s) (${sortedAffected.join(", ")}) atop ${baseIndex.id}`;
+if (skippedDependents > 0) {
+  reason += `; ${dirty.size} changed package(s), early-cutoff skipped ${skippedDependents} downstream dependent(s)`;
 }
 
 emit({
   mode: "delta",
   base_index_id: baseIndex.id,
-  target_dirs: Array.from(affected).sort(),
+  target_dirs: sortedAffected,
   delete_paths: [...new Set(deleteList)].sort(),
-  reason: `incremental delta on ${affected.size}/${wsDirs.length} workspace(s) (${Array.from(affected).sort().join(", ")}) atop ${baseIndex.id}`,
+  reason,
 });
 NODE
 
