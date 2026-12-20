@@ -1,0 +1,65 @@
+# Official first-party reusable template: //gitslice/automations/codeintel-scip-jvm
+# Generates and uploads compiler-grade Java/Kotlin/Android SCIP code intelligence
+# via scip-java (Gradle + Kotlin Analysis API) with incremental multi-module
+# delta support and zero user tokens or folder secrets.
+version: 1
+description: Generate and upload a Java/Kotlin/Android SCIP code intelligence index via scip-java (Gradle, incremental multi-module deltas, zero user tokens)
+inputs:
+  slice:
+    type: string
+    description: Optional target slice (account/slice); leave empty to auto-resolve from the automation's folder
+    default: ""
+    pattern: "^(|[A-Za-z0-9_-]+[/:][A-Za-z0-9_-]+)$"
+  workdir:
+    type: string
+    description: Relative working directory containing the Gradle build (settings.gradle(.kts) or build.gradle(.kts))
+    default: "."
+  path_prefix:
+    type: string
+    description: Optional sub-root path prefix within the slice for monorepo subprojects (defaults to folder or workdir)
+    default: ""
+  full_index:
+    type: boolean
+    description: Force a full multi-module SCIP rebuild instead of an incremental delta
+    default: "false"
+  max_delta_modules:
+    type: string
+    description: Maximum affected Gradle modules for an incremental delta before falling back to a full rebuild
+    default: "6"
+    pattern: "^[1-9][0-9]{0,2}$"
+  gradle_tasks:
+    type: string
+    description: Optional space-separated Gradle compile tasks override (auto-detects JVM/Kotlin/Android compile tasks when empty)
+    default: ""
+  setup_command:
+    type: string
+    description: Optional setup command to run before Gradle (for example installing an Android SDK)
+    default: ""
+  indexer_version:
+    type: string
+    description: scip-java version (release tag such as 0.15.0, or 0.0.0-SNAPSHOT for AGP 9 / Kotlin 2.5+ builds)
+    default: 0.0.0-SNAPSHOT
+    pattern: "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$"
+  use_local_caches:
+    type: boolean
+    description: Isolate ANDROID_HOME (.android-sdk) and GRADLE_USER_HOME (.gradle-home) inside workdir so container caches hit cleanly
+    default: "true"
+  server_addr:
+    type: string
+    description: Gitslice server address (only used when invoked outside a Gitslice automation run)
+    default: api.gitslice.io:443
+  gs_bin:
+    type: string
+    description: Optional path to a gs CLI binary (only used when invoked outside a Gitslice automation run)
+    default: ""
+timeout: 15m
+retry: 2
+action:
+  bash:
+    image: eclipse-temurin:21-jdk
+    network: true
+    checkout: folder
+    cache:
+      - key: "codeintel-scip-jvm-tool-v1"
+        paths: [".scip-java-cache"]
+    script: scripts/codeintel-scip-jvm.sh

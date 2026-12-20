@@ -23,6 +23,17 @@ SCIP_FILE="${INPUT_SCIP_FILE:-index.scip}"
 INDEXER_VERSION="${INPUT_INDEXER_VERSION:-auto}"
 SERVER_ADDR="${INPUT_SERVER_ADDR:-api.gitslice.io:443}"
 GS_BIN_INPUT="${INPUT_GS_BIN:-}"
+WORKSPACE_MODE="${INPUT_WORKSPACE_MODE:-auto}"
+NODE_HEAP_MB="${INPUT_NODE_HEAP_MB:-${CODEINTEL_NODE_HEAP_MB:-}}"
+MAX_DELTA_PACKAGES="${INPUT_MAX_DELTA_PACKAGES:-${CODEINTEL_MAX_DELTA_PACKAGES:-6}}"
+FORCE_FULL=0
+case "${INPUT_FULL_INDEX:-${CODEINTEL_FULL_INDEX:-0}}" in
+  1|true|TRUE|yes|YES) FORCE_FULL=1 ;;
+esac
+EXCLUDE_TESTS=0
+case "${INPUT_EXCLUDE_TESTS:-${CODEINTEL_EXCLUDE_TESTS:-0}}" in
+  1|true|TRUE|yes|YES) EXCLUDE_TESTS=1 ;;
+esac
 
 case "$INDEXER" in
   go|typescript|python|rust|custom) ;;
@@ -75,19 +86,32 @@ if command -v gs-auto >/dev/null 2>&1; then
   HAS_GS_AUTO=1
 fi
 FALLBACK_TOKEN="${GS_CODEINTEL_TOKEN:-${GS_TOKEN:-}}"
+DRY_RUN="${CODEINTEL_DRY_RUN:-0}"
 
-if [ -z "$BRIDGE_URL" ] && [ "$HAS_GS_AUTO" -eq 0 ] && [ -z "$FALLBACK_TOKEN" ]; then
+if [ "$DRY_RUN" != "1" ] && [ -z "$BRIDGE_URL" ] && [ "$HAS_GS_AUTO" -eq 0 ] && [ -z "$FALLBACK_TOKEN" ]; then
   echo "not inside a Gitslice automation run and GS_CODEINTEL_TOKEN is not set; skipping SCIP upload"
   exit 0
 fi
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+GENERATED_CFGS=()
+cleanup_temp() {
+  for f in "${GENERATED_CFGS[@]:-}"; do
+    [ -n "$f" ] && rm -f "$f"
+  done
+  rm -rf "$TMP_DIR"
+}
+trap cleanup_temp EXIT
 mkdir -p "$TMP_DIR/bin"
 
 set_output() {
   local key="$1" val="$2"
-  if [ "$HAS_GS_AUTO" -eq 1 ] && [ -n "$val" ]; then
+  if [ -z "$val" ]; then
+    return 0
+  fi
+  if [ -n "${GITSLICE_OUTPUT:-}" ]; then
+    printf '%s=%s\n' "$key" "$val" >> "$GITSLICE_OUTPUT"
+  elif [ "$HAS_GS_AUTO" -eq 1 ]; then
     gs-auto set-output "$key" "$val" >/dev/null 2>&1 || true
   fi
 }
@@ -96,6 +120,10 @@ url_encode() {
   local raw="$1"
   if command -v jq >/dev/null 2>&1; then
     printf '%s' "$raw" | jq -sRr @uri
+  elif command -v node >/dev/null 2>&1; then
+    node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' "$raw"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import sys,urllib.parse; sys.stdout.write(urllib.parse.quote(sys.argv[1], safe=""))' "$raw"
   else
     printf '%s' "$raw"
   fi
@@ -154,6 +182,450 @@ run_npm_with_retry() {
     attempt=$((attempt + 1))
   done
 }
+
+emit_index_outputs_from_json() {
+  local raw_json="$1"
+  if [ -z "$raw_json" ]; then
+    return 0
+  fi
+  local id="" slice="" commit="" idx_name="" docs="" syms="" occs=""
+  if command -v jq >/dev/null 2>&1; then
+    local obj
+    obj="$(printf '%s' "$raw_json" | jq -c '.codeintel // .' 2>/dev/null || true)"
+    if [ -z "$obj" ] || [ "$obj" = "null" ]; then
+      return 0
+    fi
+    id="$(printf '%s' "$obj" | jq -r '.id // empty' 2>/dev/null || true)"
+    slice="$(printf '%s' "$obj" | jq -r '.slice // empty' 2>/dev/null || true)"
+    commit="$(printf '%s' "$obj" | jq -r '.commit_id // empty' 2>/dev/null || true)"
+    idx_name="$(printf '%s' "$obj" | jq -r '.indexer_name // empty' 2>/dev/null || true)"
+    docs="$(printf '%s' "$obj" | jq -r 'if .document_count != null then (.document_count | tostring) else empty end' 2>/dev/null || true)"
+    syms="$(printf '%s' "$obj" | jq -r 'if .symbol_count != null then (.symbol_count | tostring) else empty end' 2>/dev/null || true)"
+    occs="$(printf '%s' "$obj" | jq -r 'if .occurrence_count != null then (.occurrence_count | tostring) else empty end' 2>/dev/null || true)"
+  elif command -v node >/dev/null 2>&1; then
+    local parsed
+    parsed="$(node -e '
+      try {
+        const d = JSON.parse(process.argv[1]);
+        const o = (d && typeof d.codeintel === "object" && d.codeintel) ? d.codeintel : d;
+        if (!o || typeof o !== "object") process.exit(0);
+        for (const k of ["id","slice","commit_id","indexer_name","document_count","symbol_count","occurrence_count"]) {
+          console.log(o[k] == null ? "" : String(o[k]));
+        }
+      } catch {}
+    ' "$raw_json" 2>/dev/null || true)"
+    [ -z "$parsed" ] && return 0
+    {
+      IFS= read -r id || true
+      IFS= read -r slice || true
+      IFS= read -r commit || true
+      IFS= read -r idx_name || true
+      IFS= read -r docs || true
+      IFS= read -r syms || true
+      IFS= read -r occs || true
+    } <<< "$parsed"
+  else
+    return 0
+  fi
+
+  set_output index_id "$id"
+  set_output slice "$slice"
+  set_output commit_id "$commit"
+  set_output indexer_name "$idx_name"
+  set_output document_count "$docs"
+  set_output symbol_count "$syms"
+  set_output occurrence_count "$occs"
+
+  if [ -n "$id" ]; then
+    echo "uploaded SCIP index ${id} for ${slice:-${SLICE:-slice}} @ ${commit:0:19} (${docs:-0} files, ${syms:-0} symbols, ${occs:-0} occurrences, indexer=${idx_name:-$INDEXER})"
+  fi
+}
+
+upload_delta_via_bridge() {
+  local base_id="$1"
+  local indexer_name="$2"
+  local upload_file="$3"
+  shift 3
+  local -a del_paths=("$@")
+
+  local q="?base_index_id=$(url_encode "$base_id")&indexer=$(url_encode "$indexer_name")"
+  if [ -n "$PATH_PREFIX" ]; then
+    q="${q}&path_prefix=$(url_encode "$PATH_PREFIX")"
+  fi
+  if [ -n "$SLICE" ]; then
+    q="${q}&slice=$(url_encode "$SLICE")"
+  fi
+  for dp in "${del_paths[@]:-}"; do
+    [ -n "$dp" ] && q="${q}&delete_path=$(url_encode "$dp")"
+  done
+
+  local body_file="$TMP_DIR/delta-resp.json"
+  local http_code=""
+  if [ -n "$upload_file" ]; then
+    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' \
+      -X POST \
+      -H "Content-Type: application/gzip" \
+      --data-binary "@$upload_file" \
+      "${BRIDGE_URL}/codeintel${q}" 2>/dev/null || echo "000")"
+  else
+    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' \
+      -X POST \
+      "${BRIDGE_URL}/codeintel${q}" 2>/dev/null || echo "000")"
+  fi
+
+  if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
+    emit_index_outputs_from_json "$(cat "$body_file")"
+    return 0
+  fi
+  if [ "$http_code" = "404" ] || [ "$http_code" = "412" ]; then
+    echo "== delta upload base unavailable (HTTP ${http_code}); falling back to full index" >&2
+    return 2
+  fi
+  echo "delta SCIP upload failed (HTTP ${http_code}): $(cat "$body_file")" >&2
+  return 1
+}
+
+# For TypeScript monorepos (pnpm-workspace.yaml or package.json#workspaces),
+# plan incremental delta vs full rebuild BEFORE install_command so noop and
+# delete-only commits finish in seconds without reinstalling node_modules.
+TS_IS_MONOREPO=0
+TS_PLAN_MODE="full"
+TS_PLAN_REASON="default full index"
+TS_PLAN_BASE_INDEX_ID=""
+TS_PLAN_TARGET_DIRS=()
+TS_PLAN_DELETE_PATHS=()
+TS_ALL_WORKSPACE_DIRS=()
+
+if [ "$INDEXER" = "typescript" ] && [ "$WORKSPACE_MODE" != "single" ] && command -v node >/dev/null 2>&1; then
+  TS_WS_DISCOVERY="$TMP_DIR/ts-workspaces.json"
+  node - "$WORKSPACE_MODE" > "$TS_WS_DISCOVERY" <<'NODE'
+const fs = require("fs");
+const path = require("path");
+
+const mode = process.argv[2] || "auto";
+
+function parsePnpmWorkspaceGlobs(file) {
+  const lines = fs.readFileSync(file, "utf8").split(/\r?\n/);
+  const out = [];
+  let inPackages = false;
+  for (const raw of lines) {
+    const line = raw.replace(/#.*$/, "");
+    if (/^\s*packages\s*:\s*$/.test(line)) {
+      inPackages = true;
+      continue;
+    }
+    if (inPackages) {
+      if (/^\S/.test(line) && line.trim() !== "") {
+        inPackages = false;
+        continue;
+      }
+      const m = line.match(/^\s*-\s*["']?([^"'\s]+)["']?\s*$/);
+      if (m && !m[1].startsWith("!")) out.push(m[1]);
+    }
+  }
+  return out;
+}
+
+let globs = [];
+if (fs.existsSync("pnpm-workspace.yaml")) {
+  globs = parsePnpmWorkspaceGlobs("pnpm-workspace.yaml");
+} else if (fs.existsSync("package.json")) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+    if (Array.isArray(pkg.workspaces)) {
+      globs = pkg.workspaces.filter((g) => typeof g === "string" && !g.startsWith("!"));
+    } else if (pkg.workspaces && Array.isArray(pkg.workspaces.packages)) {
+      globs = pkg.workspaces.packages.filter((g) => typeof g === "string" && !g.startsWith("!"));
+    }
+  } catch {}
+}
+
+function expandWorkspaceGlob(pattern) {
+  const clean = pattern.replace(/^\.\//, "").replace(/\/+$/, "");
+  if (!clean || clean.includes("..")) return [];
+  if (!clean.includes("*")) {
+    return fs.existsSync(clean) && fs.statSync(clean).isDirectory() ? [clean] : [];
+  }
+  const parts = clean.split("/");
+  let dirs = ["."];
+  for (const part of parts) {
+    const next = [];
+    for (const d of dirs) {
+      if (part === "*") {
+        let entries = [];
+        try { entries = fs.readdirSync(d, { withFileTypes: true }); } catch {}
+        for (const e of entries) {
+          if (e.isDirectory() && e.name !== "node_modules" && !e.name.startsWith(".")) {
+            next.push(d === "." ? e.name : path.posix.join(d, e.name));
+          }
+        }
+      } else if (part === "**") {
+        // Bounded 2-level search for ** workspace patterns.
+        const walk = (base, depth) => {
+          next.push(base);
+          if (depth >= 2) return;
+          let entries = [];
+          try { entries = fs.readdirSync(base, { withFileTypes: true }); } catch {}
+          for (const e of entries) {
+            if (e.isDirectory() && e.name !== "node_modules" && !e.name.startsWith(".")) {
+              walk(base === "." ? e.name : path.posix.join(base, e.name), depth + 1);
+            }
+          }
+        };
+        walk(d, 0);
+      } else {
+        const cand = d === "." ? part : path.posix.join(d, part);
+        if (fs.existsSync(cand) && fs.statSync(cand).isDirectory()) next.push(cand);
+      }
+    }
+    dirs = next;
+  }
+  return dirs;
+}
+
+const seen = new Set();
+const wsDirs = [];
+for (const g of globs) {
+  for (const d of expandWorkspaceGlob(g)) {
+    if (seen.has(d)) continue;
+    if (fs.existsSync(path.join(d, "tsconfig.json"))) {
+      seen.add(d);
+      wsDirs.push(d);
+    }
+  }
+}
+wsDirs.sort();
+const isMonorepo = mode === "monorepo" ? wsDirs.length > 0 : (globs.length > 0 && wsDirs.length > 0);
+process.stdout.write(JSON.stringify({ is_monorepo: isMonorepo, workspace_dirs: wsDirs }) + "\n");
+NODE
+
+  if [ "$(node -e 'console.log(require(process.argv[1]).is_monorepo ? "1" : "0")' "$TS_WS_DISCOVERY")" = "1" ]; then
+    TS_IS_MONOREPO=1
+    while IFS= read -r d; do
+      [ -n "$d" ] && TS_ALL_WORKSPACE_DIRS+=("$d")
+    done < <(node -e 'for (const d of require(process.argv[1]).workspace_dirs) console.log(d);' "$TS_WS_DISCOVERY")
+
+    TS_DIFF_PREFIX="$PATH_PREFIX"
+    if [ -z "$TS_DIFF_PREFIX" ] && [ -n "${GITSLICE_FOLDER:-}" ]; then
+      TS_DIFF_PREFIX="$(node -e '
+        const parts = (process.argv[1] || "").replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
+        const wd = (process.argv[2] || "").replace(/^\.\/+|\/+$/g, "");
+        let rel = parts.length > 2 ? parts.slice(2).join("/") : "";
+        if (wd && wd !== ".") rel = rel ? (rel + "/" + wd) : wd;
+        process.stdout.write(rel);
+      ' "${GITSLICE_FOLDER}" "$WORKDIR")"
+    fi
+
+    LATEST_JSON_FILE="$TMP_DIR/latest-codeintel.json"
+    if [ -n "${CODEINTEL_LATEST_JSON_FILE:-}" ] && [ -f "${CODEINTEL_LATEST_JSON_FILE}" ]; then
+      cp "${CODEINTEL_LATEST_JSON_FILE}" "$LATEST_JSON_FILE"
+    elif [ "$FORCE_FULL" -eq 0 ] && [ "$DRY_RUN" != "1" ] && [ -n "$BRIDGE_URL" ] && command -v curl >/dev/null 2>&1; then
+      latest_q="?indexer=$(url_encode "scip-typescript")"
+      if [ -n "$PATH_PREFIX" ]; then
+        latest_q="${latest_q}&path_prefix=$(url_encode "$PATH_PREFIX")"
+      fi
+      if [ -n "$SLICE" ]; then
+        latest_q="${latest_q}&slice=$(url_encode "$SLICE")"
+      fi
+      latest_code="$(curl -sS -o "$LATEST_JSON_FILE" -w '%{http_code}' "${BRIDGE_URL}/codeintel${latest_q}" 2>/dev/null || echo "000")"
+      if [ "$latest_code" != "200" ]; then
+        rm -f "$LATEST_JSON_FILE"
+        TS_PLAN_REASON="latest index endpoint returned HTTP ${latest_code}; falling back to full index"
+      fi
+    elif [ "$FORCE_FULL" -eq 1 ]; then
+      TS_PLAN_REASON="full_index requested"
+    fi
+
+    if [ "$FORCE_FULL" -eq 0 ] && [ -s "$LATEST_JSON_FILE" ]; then
+      TS_PLAN_OUT="$TMP_DIR/ts-plan.json"
+      node - "$LATEST_JSON_FILE" "$TS_WS_DISCOVERY" "$MAX_DELTA_PACKAGES" "$TS_DIFF_PREFIX" > "$TS_PLAN_OUT" <<'NODE'
+const fs = require("fs");
+const path = require("path");
+
+const latestPath = process.argv[2];
+const wsDirs = require(process.argv[3]).workspace_dirs || [];
+const maxDelta = Math.max(1, parseInt(process.argv[4] || "6", 10) || 6);
+const diffPrefix = (process.argv[5] || "").replace(/^\/+|\/+$/g, "");
+
+function emit(plan) {
+  process.stdout.write(JSON.stringify(plan) + "\n");
+  process.exit(0);
+}
+
+let payload;
+try {
+  payload = JSON.parse(fs.readFileSync(latestPath, "utf8"));
+} catch {
+  emit({ mode: "full", reason: "could not parse latest index JSON" });
+}
+
+const baseIndex = payload && payload.index;
+if (!payload || !payload.found || !baseIndex || !baseIndex.id) {
+  emit({ mode: "full", reason: "no previous SCIP index for TypeScript workspace" });
+}
+if (baseIndex.commit_id && payload.target_commit_id && baseIndex.commit_id === payload.target_commit_id) {
+  emit({ mode: "noop", reason: `index ${baseIndex.id} already covers ${String(payload.target_commit_id).slice(0, 12)}` });
+}
+if (!payload.diff_available || !Array.isArray(payload.changed_paths) || !Array.isArray(payload.deleted_paths)) {
+  emit({ mode: "full", reason: "server did not return changed/deleted path diff" });
+}
+
+const nameToDir = new Map();
+const pkgDeps = new Map();
+for (const dir of wsDirs) {
+  const pkgPath = path.join(dir, "package.json");
+  if (!fs.existsSync(pkgPath)) continue;
+  try {
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8"));
+    if (pkg.name) nameToDir.set(pkg.name, dir);
+    const deps = new Set([
+      ...Object.keys(pkg.dependencies || {}),
+      ...Object.keys(pkg.devDependencies || {}),
+      ...Object.keys(pkg.peerDependencies || {}),
+    ]);
+    pkgDeps.set(dir, deps);
+  } catch {}
+}
+
+const reverseDeps = new Map();
+for (const dir of wsDirs) reverseDeps.set(dir, new Set());
+for (const [dir, deps] of pkgDeps.entries()) {
+  for (const depName of deps) {
+    const targetDir = nameToDir.get(depName);
+    if (targetDir && targetDir !== dir) {
+      reverseDeps.get(targetDir).add(dir);
+    }
+  }
+}
+
+const sortedDirs = [...wsDirs].sort((a, b) => b.length - a.length);
+function stripPrefix(raw) {
+  const p = String(raw || "").replace(/^\/+/, "");
+  if (!diffPrefix) return p;
+  if (p === diffPrefix) return "";
+  if (p.startsWith(diffPrefix + "/")) return p.slice(diffPrefix.length + 1);
+  return null;
+}
+function isRootConfig(rel) {
+  return (
+    rel === "package.json" ||
+    rel === "pnpm-lock.yaml" ||
+    rel === "pnpm-workspace.yaml" ||
+    rel === "package-lock.json" ||
+    rel === "yarn.lock" ||
+    /^tsconfig[^/]*\.json$/.test(rel)
+  );
+}
+function isCodeExt(rel) {
+  return /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/i.test(rel);
+}
+function isRelevant(rel) {
+  return isCodeExt(rel) || /(^|\/)(package\.json|tsconfig[^/]*\.json)$/i.test(rel);
+}
+function findOwner(rel) {
+  for (const dir of sortedDirs) {
+    if (rel === dir || rel.startsWith(dir + "/")) return dir;
+  }
+  return null;
+}
+
+const dirty = new Set();
+const deleteList = [];
+
+for (const raw of payload.changed_paths) {
+  const rel = stripPrefix(raw);
+  if (rel === null || !rel) continue;
+  if (isRootConfig(rel)) emit({ mode: "full", reason: `root workspace config changed: ${rel}` });
+  if (!isRelevant(rel)) continue;
+  const owner = findOwner(rel);
+  if (!owner) emit({ mode: "full", reason: `unmapped TypeScript file changed: ${rel}` });
+  dirty.add(owner);
+}
+
+for (const raw of payload.deleted_paths) {
+  const rel = stripPrefix(raw);
+  if (rel === null || !rel) continue;
+  if (isRootConfig(rel)) emit({ mode: "full", reason: `root workspace config deleted: ${rel}` });
+  if (isCodeExt(rel)) {
+    deleteList.push(rel);
+  } else if (isRelevant(rel)) {
+    const owner = findOwner(rel);
+    if (owner) dirty.add(owner);
+  }
+}
+
+if (dirty.size === 0 && deleteList.length === 0) {
+  emit({ mode: "noop", reason: "no TypeScript workspace files changed since base index" });
+}
+if (dirty.size === 0 && deleteList.length > 0) {
+  emit({
+    mode: "delete_only",
+    base_index_id: baseIndex.id,
+    delete_paths: [...new Set(deleteList)].sort(),
+    reason: `deleting ${new Set(deleteList).size} removed file(s) from base index ${baseIndex.id}`,
+  });
+}
+
+const affected = new Set(dirty);
+const queue = Array.from(dirty);
+while (queue.length > 0) {
+  const cur = queue.shift();
+  for (const dep of reverseDeps.get(cur) || []) {
+    if (!affected.has(dep)) {
+      affected.add(dep);
+      queue.push(dep);
+    }
+  }
+}
+
+if (affected.size > maxDelta) {
+  emit({ mode: "full", reason: `${affected.size} affected workspaces exceed delta threshold (${maxDelta})` });
+}
+
+emit({
+  mode: "delta",
+  base_index_id: baseIndex.id,
+  target_dirs: Array.from(affected).sort(),
+  delete_paths: [...new Set(deleteList)].sort(),
+  reason: `incremental delta on ${affected.size}/${wsDirs.length} workspace(s) (${Array.from(affected).sort().join(", ")}) atop ${baseIndex.id}`,
+});
+NODE
+
+      TS_PLAN_MODE="$(node -e 'console.log(require(process.argv[1]).mode || "full")' "$TS_PLAN_OUT")"
+      TS_PLAN_REASON="$(node -e 'console.log(require(process.argv[1]).reason || "")' "$TS_PLAN_OUT")"
+      TS_PLAN_BASE_INDEX_ID="$(node -e 'console.log(require(process.argv[1]).base_index_id || "")' "$TS_PLAN_OUT")"
+      while IFS= read -r d; do
+        [ -n "$d" ] && TS_PLAN_TARGET_DIRS+=("$d")
+      done < <(node -e 'for (const d of (require(process.argv[1]).target_dirs || [])) console.log(d);' "$TS_PLAN_OUT")
+      while IFS= read -r p; do
+        [ -n "$p" ] && TS_PLAN_DELETE_PATHS+=("$p")
+      done < <(node -e 'for (const p of (require(process.argv[1]).delete_paths || [])) console.log(p);' "$TS_PLAN_OUT")
+    fi
+
+    echo "== codeintel plan: mode=${TS_PLAN_MODE} (${TS_PLAN_REASON})"
+
+    if [ "$TS_PLAN_MODE" = "noop" ]; then
+      set_output mode noop
+      exit 0
+    fi
+
+    if [ "$TS_PLAN_MODE" = "delete_only" ] && [ "$DRY_RUN" != "1" ] && [ -n "$BRIDGE_URL" ]; then
+      echo "== uploading delete-only SCIP delta (${#TS_PLAN_DELETE_PATHS[@]} deleted paths) via Gitslice run bridge"
+      rc=0
+      upload_delta_via_bridge "$TS_PLAN_BASE_INDEX_ID" "scip-typescript" "" "${TS_PLAN_DELETE_PATHS[@]}" || rc=$?
+      if [ "$rc" -eq 0 ]; then
+        set_output mode delete_only
+        exit 0
+      elif [ "$rc" -ne 2 ]; then
+        exit "$rc"
+      fi
+      TS_PLAN_MODE="full"
+      TS_PLAN_BASE_INDEX_ID=""
+      TS_PLAN_TARGET_DIRS=()
+      TS_PLAN_DELETE_PATHS=()
+    fi
+  fi
+fi
 
 if [ -n "$INSTALL_CMD" ] && [ "$INSTALL_CMD" != "none" ]; then
   echo "+ $INSTALL_CMD"
@@ -592,18 +1064,130 @@ GOMERGE
         fi
       fi
     fi
-    if [ -n "$TS_ENTRY" ]; then
-      echo "== indexing TypeScript/JavaScript with cached @sourcegraph/scip-typescript"
-      node "$TS_ENTRY" "${TS_ARGS[@]}" "${EXTRA_ARGS[@]}"
+    run_scip_ts_cmd() {
+      local out_scip="$1"
+      shift
+      local -a cmd_args=("$@")
+      local -a node_flags=()
+      if [ -n "$NODE_HEAP_MB" ]; then
+        node_flags=("--max-old-space-size=${NODE_HEAP_MB}")
+      fi
+      if [ -n "$TS_ENTRY" ]; then
+        node "${node_flags[@]}" "$TS_ENTRY" index --output "$out_scip" "${cmd_args[@]}" "${EXTRA_ARGS[@]}"
+      else
+        local extra_node_opts="${NODE_OPTIONS:-}"
+        if [ -n "$NODE_HEAP_MB" ]; then
+          extra_node_opts="${extra_node_opts:+${extra_node_opts} }--max-old-space-size=${NODE_HEAP_MB}"
+        fi
+        run_npm_with_retry "npx @sourcegraph/scip-typescript@${TS_SCIP_VER}" \
+          env \
+            NODE_OPTIONS="$extra_node_opts" \
+            NPM_CONFIG_LEGACY_PEER_DEPS=true \
+            NPM_CONFIG_AUDIT=false \
+            NPM_CONFIG_FUND=false \
+            NPM_CONFIG_FETCH_RETRIES="${NPM_CONFIG_FETCH_RETRIES:-5}" \
+            npx --yes "@sourcegraph/scip-typescript@${TS_SCIP_VER}" index --output "$out_scip" "${cmd_args[@]}" "${EXTRA_ARGS[@]}"
+      fi
+    }
+
+    generate_monorepo_tsconfigs() {
+      for f in "${GENERATED_CFGS[@]:-}"; do
+        [ -n "$f" ] && rm -f "$f"
+      done
+      GENERATED_CFGS=()
+      local -a dirs=("$@")
+      local cfg_list="$TMP_DIR/monorepo-cfgs.txt"
+      node - "$EXCLUDE_TESTS" "${dirs[@]}" > "$cfg_list" <<'NODE'
+const fs = require("fs");
+const path = require("path");
+
+const excludeTests = process.argv[2] === "1";
+const dirs = process.argv.slice(3).filter(Boolean);
+const testGlobs = [
+  "**/*.test.ts",
+  "**/*.test.tsx",
+  "**/*.spec.ts",
+  "**/*.spec.tsx",
+  "**/__tests__/**",
+  "**/vitest.config.*",
+  "**/jest.config.*",
+];
+
+for (const dir of dirs) {
+  const basePath = path.join(dir, "tsconfig.json");
+  if (!fs.existsSync(basePath)) continue;
+  const outPath = path.join(dir, "tsconfig.codeintel.json");
+  const cfg = {
+    extends: "./tsconfig.json",
+    compilerOptions: {
+      noEmit: true,
+      skipLibCheck: true,
+    },
+  };
+  if (excludeTests) {
+    cfg.exclude = ["node_modules", "dist", "build", ".next", ".turbo", ...testGlobs];
+  }
+  fs.writeFileSync(outPath, JSON.stringify(cfg, null, 2) + "\n", "utf8");
+  console.log(outPath);
+}
+NODE
+      while IFS= read -r cfg; do
+        [ -n "$cfg" ] && GENERATED_CFGS+=("$cfg")
+      done < "$cfg_list"
+    }
+
+    if [ "$TS_IS_MONOREPO" -eq 1 ]; then
+      if [ "$TS_PLAN_MODE" = "delta" ] && [ "${#TS_PLAN_TARGET_DIRS[@]}" -gt 0 ]; then
+        generate_monorepo_tsconfigs "${TS_PLAN_TARGET_DIRS[@]}"
+        if [ "${#GENERATED_CFGS[@]}" -gt 0 ]; then
+          rm -f "$SCIP_OUT"
+          echo "== indexing ${#GENERATED_CFGS[@]} TypeScript workspace(s) (delta) with @sourcegraph/scip-typescript@${TS_SCIP_VER}"
+          run_scip_ts_cmd "$SCIP_OUT" --no-global-caches --no-progress-bar "${GENERATED_CFGS[@]}"
+          if [ ! -s "$SCIP_OUT" ]; then
+            echo "SCIP index file was not generated or is empty: $SCIP_OUT" >&2
+            exit 1
+          fi
+          DELTA_GZ="$TMP_DIR/codeintel-typescript-delta.scip.gz"
+          gzip -c "$SCIP_OUT" > "$DELTA_GZ"
+          if [ "$DRY_RUN" = "1" ]; then
+            echo "== CODEINTEL_DRY_RUN=1 (delta); skipping upload"
+            set_output mode delta
+            exit 0
+          fi
+          if [ -n "$BRIDGE_URL" ] && command -v curl >/dev/null 2>&1; then
+            echo "== uploading incremental SCIP delta atop ${TS_PLAN_BASE_INDEX_ID} via Gitslice run bridge"
+            rc=0
+            upload_delta_via_bridge "$TS_PLAN_BASE_INDEX_ID" "scip-typescript" "$DELTA_GZ" "${TS_PLAN_DELETE_PATHS[@]:-}" || rc=$?
+            if [ "$rc" -eq 0 ]; then
+              set_output mode delta
+              exit 0
+            elif [ "$rc" -ne 2 ]; then
+              exit "$rc"
+            fi
+          fi
+        fi
+      fi
+
+      generate_monorepo_tsconfigs "${TS_ALL_WORKSPACE_DIRS[@]}"
+      if [ "${#GENERATED_CFGS[@]}" -eq 0 ]; then
+        echo "no workspace tsconfig.json files found in monorepo" >&2
+        exit 1
+      fi
+      rm -f "$SCIP_OUT"
+      echo "== indexing ${#GENERATED_CFGS[@]} TypeScript workspace(s) (full) with @sourcegraph/scip-typescript@${TS_SCIP_VER}"
+      run_scip_ts_cmd "$SCIP_OUT" --no-global-caches --no-progress-bar "${GENERATED_CFGS[@]}"
+      set_output mode full
     else
-      echo "== indexing TypeScript/JavaScript with @sourcegraph/scip-typescript@${TS_SCIP_VER}"
-      run_npm_with_retry "npx @sourcegraph/scip-typescript@${TS_SCIP_VER}" \
-        env \
-          NPM_CONFIG_LEGACY_PEER_DEPS=true \
-          NPM_CONFIG_AUDIT=false \
-          NPM_CONFIG_FUND=false \
-          NPM_CONFIG_FETCH_RETRIES="${NPM_CONFIG_FETCH_RETRIES:-5}" \
-          npx --yes "@sourcegraph/scip-typescript@${TS_SCIP_VER}" "${TS_ARGS[@]}" "${EXTRA_ARGS[@]}"
+      local_ts_args=()
+      if [ ! -f tsconfig.json ] && [ ! -f jsconfig.json ]; then
+        local_ts_args+=(--infer-tsconfig)
+      fi
+      if [ -n "$TS_ENTRY" ]; then
+        echo "== indexing TypeScript/JavaScript with cached @sourcegraph/scip-typescript"
+      else
+        echo "== indexing TypeScript/JavaScript with @sourcegraph/scip-typescript@${TS_SCIP_VER}"
+      fi
+      run_scip_ts_cmd "$SCIP_OUT" "${local_ts_args[@]}"
     fi
     ;;
 
@@ -661,37 +1245,10 @@ else
   gzip -c "$SCIP_OUT" > "$UPLOAD_FILE"
 fi
 
-emit_index_outputs_from_json() {
-  local raw_json="$1"
-  if ! command -v jq >/dev/null 2>&1 || [ -z "$raw_json" ]; then
-    return 0
-  fi
-  local obj
-  obj="$(printf '%s' "$raw_json" | jq -c '.codeintel // .' 2>/dev/null || true)"
-  if [ -z "$obj" ] || [ "$obj" = "null" ]; then
-    return 0
-  fi
-  local id slice commit idx_name docs syms occs
-  id="$(printf '%s' "$obj" | jq -r '.id // empty' 2>/dev/null || true)"
-  slice="$(printf '%s' "$obj" | jq -r '.slice // empty' 2>/dev/null || true)"
-  commit="$(printf '%s' "$obj" | jq -r '.commit_id // empty' 2>/dev/null || true)"
-  idx_name="$(printf '%s' "$obj" | jq -r '.indexer_name // empty' 2>/dev/null || true)"
-  docs="$(printf '%s' "$obj" | jq -r 'if .document_count != null then (.document_count | tostring) else empty end' 2>/dev/null || true)"
-  syms="$(printf '%s' "$obj" | jq -r 'if .symbol_count != null then (.symbol_count | tostring) else empty end' 2>/dev/null || true)"
-  occs="$(printf '%s' "$obj" | jq -r 'if .occurrence_count != null then (.occurrence_count | tostring) else empty end' 2>/dev/null || true)"
-
-  set_output index_id "$id"
-  set_output slice "$slice"
-  set_output commit_id "$commit"
-  set_output indexer_name "$idx_name"
-  set_output document_count "$docs"
-  set_output symbol_count "$syms"
-  set_output occurrence_count "$occs"
-
-  if [ -n "$id" ]; then
-    echo "uploaded SCIP index ${id} for ${slice:-slice} @ ${commit:0:19} (${docs:-0} files, ${syms:-0} symbols, ${occs:-0} occurrences, indexer=${idx_name:-$INDEXER})"
-  fi
-}
+if [ "$DRY_RUN" = "1" ]; then
+  echo "== CODEINTEL_DRY_RUN=1; skipping upload"
+  exit 0
+fi
 
 upload_via_bridge() {
   local qs=""

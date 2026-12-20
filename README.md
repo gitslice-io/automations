@@ -22,7 +22,8 @@ Each template lives as a standalone `<name>.yaml` file directly in
 | **Cloudflare Deploy** | `//gitslice/automations/cloudflare-deploy@v2.0.0` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com`, `registry.npmjs.org` | `version_id`, `deployment_url` |
 | **Forbid Dependencies** | `//gitslice/automations/forbid-deps` | _(none)_ | _(none)_ | `violations_count`, `checked_files`, `skipped_files`, `truncated`, `status` |
 | **SCIP Code Intelligence (Go)** | `//gitslice/automations/codeintel-scip` | _(none — automatic per-run token)_ | `proxy.golang.org`, `sum.golang.org`, `storage.googleapis.com` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count` |
-| **SCIP Code Intelligence (TypeScript/JS)** | `//gitslice/automations/codeintel-scip-ts` | _(none — automatic per-run token)_ | `registry.npmjs.org` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count` |
+| **SCIP Code Intelligence (TypeScript/JS)** | `//gitslice/automations/codeintel-scip-ts` | _(none — automatic per-run token)_ | `registry.npmjs.org` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count`, `mode` |
+| **SCIP Code Intelligence (Java/Kotlin/Android)** | `//gitslice/automations/codeintel-scip-jvm` | _(none — automatic per-run token)_ | _(container network)_ | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count`, `mode` |
 
 Inspect any template's full input schema, secrets, network hosts, and available
 tags from the CLI:

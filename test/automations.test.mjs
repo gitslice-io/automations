@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -1607,6 +1607,229 @@ exit 1
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("codeintel-scip.sh plans TypeScript monorepo noop, delete_only, reverse-dep delta, and 412 full fallback", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-ts-mono-"));
+  const cacheDir = join(dir, "tool-cache");
+  const scipCalls = [];
+  const bridgeReqs = [];
+  let latestResponse = null;
+  let postStatusOverride = 200;
+
+  const bridgeServer = await startMockHttpServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      bridgeReqs.push({ method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams.entries()), deletePaths: url.searchParams.getAll("delete_path"), bytes: Buffer.concat(chunks).length });
+      if (req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(latestResponse));
+        return;
+      }
+      const code = postStatusOverride;
+      if (code === 412) {
+        postStatusOverride = 200;
+        res.writeHead(412, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "base index gone" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "ci_ts_new", slice: "acme/mono", commit_id: "sha256:new", indexer_name: "scip-typescript", document_count: 10, symbol_count: 50, occurrence_count: 200 }));
+    });
+  });
+
+  try {
+    mkdirSync(join(dir, "packages", "core"), { recursive: true });
+    mkdirSync(join(dir, "apps", "web"), { recursive: true });
+    mkdirSync(join(dir, "apps", "admin"), { recursive: true });
+    writeFileSync(join(dir, "pnpm-workspace.yaml"), "packages:\n  - 'packages/*'\n  - 'apps/*'\n");
+    writeFileSync(join(dir, "packages", "core", "package.json"), JSON.stringify({ name: "@acme/core" }));
+    writeFileSync(join(dir, "packages", "core", "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }));
+    writeFileSync(join(dir, "apps", "web", "package.json"), JSON.stringify({ name: "@acme/web", dependencies: { "@acme/core": "workspace:*" } }));
+    writeFileSync(join(dir, "apps", "web", "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }));
+    writeFileSync(join(dir, "apps", "admin", "package.json"), JSON.stringify({ name: "@acme/admin" }));
+    writeFileSync(join(dir, "apps", "admin", "tsconfig.json"), JSON.stringify({ compilerOptions: { strict: true } }));
+
+    // Seed fake cached scip-typescript entrypoint.
+    const fakePkg = join(cacheDir, "node_modules", "@sourcegraph", "scip-typescript", "dist", "src");
+    mkdirSync(fakePkg, { recursive: true });
+    const callLog = join(dir, "ts-calls.log");
+    writeFileSync(join(cacheDir, ".version"), "0.6.2\n");
+    writeFileSync(
+      join(fakePkg, "main.js"),
+      `const fs = require("node:fs");
+const args = process.argv.slice(2);
+const outIdx = args.indexOf("--output");
+const outFile = args[outIdx + 1];
+const cfgs = args.filter((a) => a.endsWith(".json"));
+fs.appendFileSync(${JSON.stringify(callLog)}, JSON.stringify(cfgs) + "\\n");
+fs.writeFileSync(outFile, Buffer.from("fake-scip-bytes"));
+`,
+    );
+
+    const baseEnv = {
+      ...process.env,
+      GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+      INPUT_INDEXER: "typescript",
+      INPUT_SLICE: "acme/mono",
+      INPUT_PATH_PREFIX: "turbo",
+      INPUT_INDEXER_VERSION: "0.6.2",
+      INPUT_EXCLUDE_TESTS: "true",
+      INPUT_INSTALL_COMMAND: "echo SHOULD_NOT_INSTALL_ON_NOOP",
+      CODEINTEL_TS_CACHE_DIR: cacheDir,
+    };
+
+    // 1. No-op when only non-TS paths changed (install_command must NOT run).
+    latestResponse = { found: true, target_commit_id: "c2", diff_available: true, index: { id: "ci_base", commit_id: "c1" }, changed_paths: ["android/App.kt"], deleted_paths: [] };
+    const noopRes = await runBashAsync(codeintelScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(noopRes.status, 0, noopRes.stderr + noopRes.stdout);
+    assert.match(noopRes.stdout, /mode=noop/);
+    assert.doesNotMatch(noopRes.stdout, /SHOULD_NOT_INSTALL_ON_NOOP/);
+
+    // 2. Delete-only when only a TS file was deleted.
+    bridgeReqs.length = 0;
+    latestResponse = { found: true, target_commit_id: "c3", diff_available: true, index: { id: "ci_base", commit_id: "c1" }, changed_paths: [], deleted_paths: ["turbo/apps/admin/src/old.ts"] };
+    const delRes = await runBashAsync(codeintelScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(delRes.status, 0, delRes.stderr + delRes.stdout);
+    assert.match(delRes.stdout, /mode=delete_only/);
+    assert.equal(bridgeReqs.length, 2);
+    assert.equal(bridgeReqs[1].method, "POST");
+    assert.equal(bridgeReqs[1].query.base_index_id, "ci_base");
+    assert.deepEqual(bridgeReqs[1].deletePaths, ["apps/admin/src/old.ts"]);
+
+    // 3. Delta on packages/core expands to reverse dependent apps/web (NOT apps/admin).
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = { found: true, target_commit_id: "c4", diff_available: true, index: { id: "ci_base", commit_id: "c1" }, changed_paths: ["turbo/packages/core/src/index.ts"], deleted_paths: [] };
+    const deltaRes = await runBashAsync(codeintelScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(deltaRes.status, 0, deltaRes.stderr + deltaRes.stdout);
+    assert.match(deltaRes.stdout, /mode=delta/);
+    const deltaCfgs = JSON.parse(readFileSync(callLog, "utf8").trim());
+    assert.deepEqual(deltaCfgs, ["apps/web/tsconfig.codeintel.json", "packages/core/tsconfig.codeintel.json"]);
+    assert.equal(bridgeReqs[1].query.base_index_id, "ci_base");
+
+    // 4. HTTP 412 on delta automatically falls back to full 3-package rebuild.
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    postStatusOverride = 412;
+    const fbRes = await runBashAsync(codeintelScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(fbRes.status, 0, fbRes.stderr + fbRes.stdout);
+    const fbCalls = readFileSync(callLog, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.equal(fbCalls.length, 2);
+    assert.equal(fbCalls[0].length, 2);
+    assert.equal(fbCalls[1].length, 3);
+    // Temporary tsconfig.codeintel.json files must be cleaned up on exit.
+    assert.equal(existsSync(join(dir, "packages", "core", "tsconfig.codeintel.json")), false);
+  } finally {
+    await bridgeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("codeintel-scip-jvm.sh plans Gradle/Android noop, delete_only, reverse-dep delta, and full fallback", async () => {
+  const jvmScriptPath = join(process.cwd(), "scripts", "codeintel-scip-jvm.sh");
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-jvm-"));
+  const bridgeReqs = [];
+  let latestResponse = null;
+
+  const bridgeServer = await startMockHttpServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      bridgeReqs.push({ method: req.method, path: url.pathname, query: Object.fromEntries(url.searchParams.entries()), deletePaths: url.searchParams.getAll("delete_path"), bytes: Buffer.concat(chunks).length });
+      if (req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(latestResponse));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: "ci_jvm_new", slice: "acme/app", commit_id: "sha256:new", indexer_name: "scip-java", document_count: 42, symbol_count: 400, occurrence_count: 1500 }));
+    });
+  });
+
+  try {
+    mkdirSync(join(dir, "core", "api"), { recursive: true });
+    mkdirSync(join(dir, "feature", "mail"), { recursive: true });
+    mkdirSync(join(dir, "feature", "settings"), { recursive: true });
+    mkdirSync(join(dir, "app"), { recursive: true });
+    writeFileSync(
+      join(dir, "settings.gradle.kts"),
+      'include(":core:api")\ninclude(":feature:mail")\ninclude(":feature:settings")\ninclude(":app")\n',
+    );
+    writeFileSync(join(dir, "core", "api", "build.gradle.kts"), 'plugins { alias(libs.plugins.kotlin.jvm) }\n');
+    writeFileSync(join(dir, "feature", "mail", "build.gradle.kts"), 'plugins { alias(libs.plugins.android.library) }\ndependencies { implementation(project(":core:api")) }\n');
+    writeFileSync(join(dir, "feature", "settings", "build.gradle.kts"), 'plugins { alias(libs.plugins.android.library) }\n');
+    writeFileSync(join(dir, "app", "build.gradle.kts"), 'plugins { alias(libs.plugins.android.application) }\ndependencies { implementation(project(":feature:mail")) }\n');
+
+    const fakeScipJava = join(dir, "fake-scip-java");
+    const callLog = join(dir, "jvm-calls.log");
+    writeFileSync(
+      fakeScipJava,
+      `#!/usr/bin/env bash
+set -euo pipefail
+out=""
+args=("$@")
+for ((i=0; i<\${#args[@]}; i++)); do
+  if [ "\${args[$i]}" = "--output" ]; then
+    out="\${args[$((i+1))]}"
+  fi
+done
+echo "$*" >> ${JSON.stringify(callLog)}
+printf 'fake-jvm-scip' > "$out"
+`,
+    );
+    chmodSync(fakeScipJava, 0o755);
+
+    const baseEnv = {
+      ...process.env,
+      GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+      INPUT_SLICE: "acme/app",
+      INPUT_PATH_PREFIX: "android",
+      INPUT_USE_LOCAL_CACHES: "false",
+      CODEINTEL_SCIP_JAVA_BIN: fakeScipJava,
+    };
+
+    // 1. Delete-only when only a .kt file is deleted.
+    latestResponse = { found: true, target_commit_id: "c2", diff_available: true, index: { id: "ci_base_jvm", commit_id: "c1" }, changed_paths: [], deleted_paths: ["android/feature/settings/src/Old.kt"] };
+    const delRes = await runBashAsync(jvmScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(delRes.status, 0, delRes.stderr + delRes.stdout);
+    assert.match(delRes.stdout, /mode=delete_only/);
+    assert.equal(bridgeReqs[1].query.base_index_id, "ci_base_jvm");
+    assert.equal(bridgeReqs[1].query.path_prefix, "android");
+    assert.deepEqual(bridgeReqs[1].deletePaths, ["feature/settings/src/Old.kt"]);
+
+    // 2. Delta on :core:api expands transitively to :feature:mail and :app (not :feature:settings).
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = { found: true, target_commit_id: "c3", diff_available: true, index: { id: "ci_base_jvm", commit_id: "c1" }, changed_paths: ["android/core/api/src/Main.kt"], deleted_paths: [] };
+    const deltaRes = await runBashAsync(jvmScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(deltaRes.status, 0, deltaRes.stderr + deltaRes.stdout);
+    assert.match(deltaRes.stdout, /mode=delta/);
+    const invoked = readFileSync(callLog, "utf8").trim();
+    assert.match(invoked, /:core:api:compileKotlin/);
+    assert.match(invoked, /:feature:mail:compileDebugKotlin/);
+    assert.match(invoked, /:app:compileDebugKotlin/);
+    assert.doesNotMatch(invoked, /:feature:settings:/);
+    assert.equal(bridgeReqs[1].query.base_index_id, "ci_base_jvm");
+
+    // 3. Root gradle/libs.versions.toml change triggers full rebuild.
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = { found: true, target_commit_id: "c4", diff_available: true, index: { id: "ci_base_jvm", commit_id: "c1" }, changed_paths: ["android/gradle/libs.versions.toml"], deleted_paths: [] };
+    const fullRes = await runBashAsync(jvmScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(fullRes.status, 0, fullRes.stderr + fullRes.stdout);
+    assert.match(fullRes.stdout, /mode=full/);
+    const fullInvoked = readFileSync(callLog, "utf8").trim();
+    assert.match(fullInvoked, /scipPrintDependencies compileKotlin compileTestKotlin compileDebugKotlin compileDebugUnitTestKotlin/);
+    assert.equal(bridgeReqs[1].query.base_index_id, undefined);
+  } finally {
+    await bridgeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 
 

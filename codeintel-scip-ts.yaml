@@ -43,6 +43,29 @@ inputs:
     description: npm package version tag for the SCIP indexer (pinned to 0.6.2 by default)
     default: 0.6.2
     pattern: "^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$"
+  full_index:
+    type: boolean
+    description: Force a full TypeScript SCIP rebuild instead of an incremental monorepo delta
+    default: "false"
+  workspace_mode:
+    type: choice
+    description: Project layout mode (auto detects pnpm/npm/yarn monorepo workspaces vs single root tsconfig)
+    options: [auto, single, monorepo]
+    default: auto
+  exclude_tests:
+    type: boolean
+    description: Exclude test file globs when generating temporary per-workspace tsconfigs in monorepo mode
+    default: "false"
+  node_heap_mb:
+    type: string
+    description: Optional Node.js --max-old-space-size heap limit in MiB for scip-typescript (e.g. 4096)
+    default: ""
+    pattern: "^(|[1-9][0-9]{2,4})$"
+  max_delta_packages:
+    type: string
+    description: Maximum affected monorepo packages for an incremental delta before falling back to a full rebuild
+    default: "6"
+    pattern: "^[1-9][0-9]{0,2}$"
   server_addr:
     type: string
     description: Gitslice server address (only used when invoked outside a Gitslice automation run)
