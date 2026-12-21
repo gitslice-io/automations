@@ -48,6 +48,7 @@ retry: 2
 action:
   bash:
     image: rust:1-bookworm
+    memory: 12g
     network: true
     checkout: folder
     cache:

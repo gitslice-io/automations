@@ -2322,6 +2322,13 @@ if [ "\${1:-}" = "--version" ]; then
   echo "rust-analyzer 0.3.2290-standalone (abc123456 2026-12-14)"
   exit 0
 fi
+if [ "\${1:-}" = "scip" ] && [ "\${2:-}" = "--help" ]; then
+  echo "USAGE: rust-analyzer scip [OPTIONS] <PATH>"
+  echo "  --output <PATH>"
+  echo "  --config-path <PATH>"
+  echo "  --exclude-vendored-libraries"
+  exit 0
+fi
 out=""
 args=("$@")
 for ((i=0; i<\${#args[@]}; i++)); do
@@ -2329,7 +2336,7 @@ for ((i=0; i<\${#args[@]}; i++)); do
     out="\${args[$((i+1))]}"
   fi
 done
-echo "$*" >> ${JSON.stringify(callLog)}
+echo "RA_LRU_CAP=\${RA_LRU_CAP:-} $*" >> ${JSON.stringify(callLog)}
 printf 'MOCK_RUST_SCIP_BYTES' > "$out"
 `,
     );
@@ -2394,7 +2401,7 @@ printf 'MOCK_RUST_SCIP_BYTES' > "$out"
     assert.match(cold.res.stdout, /mode=full/);
     assert.equal(cold.outputs.mode, "full");
     assert.equal(cold.setupRan, true);
-    assert.match(cold.raCalls, /^scip \. --output /);
+    assert.match(cold.raCalls, /^RA_LRU_CAP=64 scip \. --output .*--exclude-vendored-libraries.*--config-path /);
     assert.equal(gunzipSync(readFileSync(dryOut)).toString("utf8"), "MOCK_RUST_SCIP_BYTES");
 
     // 2. Non-Rust changes only -> noop skip without running setup or rust-analyzer.
@@ -2457,7 +2464,7 @@ printf 'MOCK_RUST_SCIP_BYTES' > "$out"
     assert.match(cargoToml.res.stdout, /mode=full/);
     assert.match(cargoToml.res.stdout, /Cargo\.toml/);
     assert.equal(cargoToml.outputs.mode, "full");
-    assert.match(cargoToml.raCalls, /^scip \. --output /);
+    assert.match(cargoToml.raCalls, /^RA_LRU_CAP=64 scip \. --output /);
 
     // 5. Cargo.lock and build.rs changes also trigger full index.
     for (const cfgPath of ["crates/Cargo.lock", "crates/runner/build.rs", "crates/.cargo/config.toml", "crates/rust-toolchain.toml"]) {
@@ -2493,7 +2500,7 @@ printf 'MOCK_RUST_SCIP_BYTES' > "$out"
     });
     assert.equal(apiChanged.res.status, 0, apiChanged.res.stderr + apiChanged.res.stdout);
     assert.match(apiChanged.res.stdout, /mode=full/);
-    assert.match(apiChanged.raCalls, /^scip \. --output /);
+    assert.match(apiChanged.raCalls, /^RA_LRU_CAP=64 scip \. --output /);
 
     // 7. full_index=true overrides early-cutoff noop.
     const forced = await runPlanCase(
@@ -2513,7 +2520,7 @@ printf 'MOCK_RUST_SCIP_BYTES' > "$out"
     );
     assert.equal(forced.res.status, 0, forced.res.stderr + forced.res.stdout);
     assert.match(forced.res.stdout, /mode=full/);
-    assert.match(forced.raCalls, /^scip \. --output /);
+    assert.match(forced.raCalls, /^RA_LRU_CAP=64 scip \. --output /);
 
     // 8. Legacy server omitting api_changed_paths / api_unchanged_paths still indexes .rs changes.
     const legacy = await runPlanCase({
@@ -2528,7 +2535,7 @@ printf 'MOCK_RUST_SCIP_BYTES' > "$out"
     });
     assert.equal(legacy.res.status, 0, legacy.res.stderr + legacy.res.stdout);
     assert.match(legacy.res.stdout, /mode=full/);
-    assert.match(legacy.raCalls, /^scip \. --output /);
+    assert.match(legacy.raCalls, /^RA_LRU_CAP=64 scip \. --output /);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

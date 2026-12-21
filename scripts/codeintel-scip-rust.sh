@@ -616,11 +616,35 @@ if [ -n "$RUST_ANALYZER_ARGS" ]; then
   read -r -a EXTRA_ARGS <<< "$RUST_ANALYZER_ARGS"
 fi
 
+# Bound Salsa query cache memory to avoid OOM kills on large multi-crate Cargo
+# workspaces while preserving full cross-crate precision.
+export RA_LRU_CAP="${RA_LRU_CAP:-64}"
+RA_SCIP_HELP="$("$RA_BIN" scip --help 2>&1 || true)"
+HAS_CONFIG_PATH=0
+HAS_EXCLUDE_VENDORED=0
+for arg in "${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"}"; do
+  case "$arg" in
+    --config-path|--config-path=*) HAS_CONFIG_PATH=1 ;;
+    --exclude-vendored-libraries) HAS_EXCLUDE_VENDORED=1 ;;
+  esac
+done
+if [ "$HAS_EXCLUDE_VENDORED" -eq 0 ] && printf '%s\n' "$RA_SCIP_HELP" | grep -q -- '--exclude-vendored-libraries'; then
+  EXTRA_ARGS+=(--exclude-vendored-libraries)
+fi
+if [ "$HAS_CONFIG_PATH" -eq 0 ] && printf '%s\n' "$RA_SCIP_HELP" | grep -q -- '--config-path'; then
+  RA_CONFIG_JSON="$TMP_DIR/ra-scip-config.json"
+  case "$RA_LRU_CAP" in
+    ''|*[!0-9]*) RA_LRU_CAP=64 ;;
+  esac
+  printf '{"lru":{"capacity":%s}}\n' "$RA_LRU_CAP" > "$RA_CONFIG_JSON"
+  EXTRA_ARGS+=(--config-path "$RA_CONFIG_JSON")
+fi
+
 SCIP_RAW="$TMP_DIR/index.scip"
 UPLOAD_FILE="$TMP_DIR/codeintel-rust.scip.gz"
 rm -f "$SCIP_RAW" "$UPLOAD_FILE"
 
-echo "== indexing Rust workspace with rust-analyzer scip"
+echo "== indexing Rust workspace with rust-analyzer scip (RA_LRU_CAP=${RA_LRU_CAP})"
 if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
   "$RA_BIN" scip . --output "$SCIP_RAW" "${EXTRA_ARGS[@]}"
 else
