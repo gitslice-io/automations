@@ -652,6 +652,15 @@ if [ "$USE_LOCAL_CACHES" -eq 1 ] && [ "${CODEINTEL_USE_HOST_ENV:-0}" != "1" ]; t
   mkdir -p "$HOME" "$ANDROID_HOME" "$GRADLE_USER_HOME"
 fi
 
+if [ -r "/etc/ssl/certs/java/cacerts" ] && [ -s "/etc/ssl/certs/java/cacerts" ]; then
+  case " ${GRADLE_OPTS:-} " in
+    *"javax.net.ssl.trustStore"*) ;;
+    *)
+      export GRADLE_OPTS="${GRADLE_OPTS:+${GRADLE_OPTS} }-Djavax.net.ssl.trustStore=/etc/ssl/certs/java/cacerts"
+      ;;
+  esac
+fi
+
 if ! git -C "$WORK_ABS" rev-parse HEAD >/dev/null 2>&1; then
   if [ ! -e "$WORK_ABS/.git" ] && [ ! -e "$WORK_ABS/.gs" ] && command -v git >/dev/null 2>&1; then
     seed_file=""

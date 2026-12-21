@@ -24,6 +24,7 @@ Each template lives as a standalone `<name>.yaml` file directly in
 | **SCIP Code Intelligence (Go)** | `//gitslice/automations/codeintel-scip` | _(none — automatic per-run token)_ | `proxy.golang.org`, `sum.golang.org`, `storage.googleapis.com` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count` |
 | **SCIP Code Intelligence (TypeScript/JS)** | `//gitslice/automations/codeintel-scip-ts` | _(none — automatic per-run token)_ | `registry.npmjs.org` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count`, `mode` |
 | **SCIP Code Intelligence (Java/Kotlin/Android)** | `//gitslice/automations/codeintel-scip-jvm` | _(none — automatic per-run token)_ | _(container network)_ | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count`, `mode` |
+| **SCIP Code Intelligence (Rust/Cargo)** | `//gitslice/automations/codeintel-scip-rust` | _(none — automatic per-run token)_ | _(container network)_ | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count`, `mode` |
 
 Inspect any template's full input schema, secrets, network hosts, and available
 tags from the CLI:
@@ -211,7 +212,7 @@ automations:
 
 Pass `rules_json` to enforce multiple architectural boundaries in a single run.
 
-### 9. SCIP Code Intelligence (`codeintel-scip` & `codeintel-scip-ts`)
+### 9. SCIP Code Intelligence (`codeintel-scip`, `codeintel-scip-ts`, `codeintel-scip-jvm` & `codeintel-scip-rust`)
 
 Generate compiler-grade SCIP code intelligence indexes and upload them directly
 to Gitslice CodeIntelService with **zero user tokens or folder secrets**—every
@@ -230,7 +231,7 @@ automations:
 ```
 
 For TypeScript/JavaScript projects, use `codeintel-scip-ts` (curated Node.js 22
-container):
+container with incremental monorepo deltas and early-cutoff diff classification):
 
 ```yaml
 # //acme/web/.gitslice/automations.yaml
@@ -246,10 +247,44 @@ automations:
         install_command: "pnpm install --frozen-lockfile"
 ```
 
-Both templates auto-resolve the target slice from the automation's folder (pass
-`slice`, `workdir`, or `path_prefix` for monorepo subprojects) and emit
+For Java/Kotlin/Android Gradle projects, use `codeintel-scip-jvm` (`scip-java`
+with incremental multi-module deltas and early-cutoff diff classification):
+
+```yaml
+# //acme/android/.gitslice/automations.yaml
+version: 1
+automations:
+  codeintel-jvm:
+    on: [push, manual]
+    paths: ["**/*.kt", "**/*.java", "**/build.gradle*", "settings.gradle*", "gradle/**"]
+    action:
+      uses: //gitslice/automations/codeintel-scip-jvm
+      with:
+        path_prefix: android
+```
+
+For Rust/Cargo workspaces, use `codeintel-scip-rust` (`rust-analyzer scip` with
+automatic binary provisioning/caching, warm `.cargo-home` isolation, and
+CodeIntel v3 early-cutoff fast-path skipping for non-Rust or body-only edits):
+
+```yaml
+# //acme/crates/.gitslice/automations.yaml
+version: 1
+automations:
+  codeintel-rust:
+    on: [push, manual]
+    paths: ["**/*.rs", "**/Cargo.toml", "Cargo.lock", "rust-toolchain*", ".cargo/**"]
+    action:
+      uses: //gitslice/automations/codeintel-scip-rust
+      with:
+        path_prefix: crates
+```
+
+All four templates auto-resolve the target slice from the automation's folder
+(pass `slice`, `workdir`, or `path_prefix` for monorepo subprojects) and emit
 `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`,
-`symbol_count`, and `occurrence_count` outputs.
+`symbol_count`, and `occurrence_count` outputs (`codeintel-scip-ts`,
+`codeintel-scip-jvm`, and `codeintel-scip-rust` also emit `mode`).
 
 ## Running Tests & Validation Locally
 

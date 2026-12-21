@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 
 import slackNotify, { buildSlackPayload } from "../workers/slack-notify.js";
 import githubDispatch, { buildGitHubDispatchRequest } from "../workers/github-dispatch.js";
@@ -2213,6 +2213,585 @@ printf 'fake-jvm-scip' > "$out"
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("codeintel-scip-jvm.sh preserves or safely defaults GRADLE_OPTS javax.net.ssl.trustStore and runs setup_command", async () => {
+  const jvmScriptPath = join(process.cwd(), "scripts", "codeintel-scip-jvm.sh");
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-jvm-opts-"));
+
+  try {
+    writeFileSync(join(dir, "build.gradle.kts"), 'plugins { id("java") }\n');
+    const fakeScipJava = join(dir, "fake-scip-java");
+    const envLog = join(dir, "gradle-opts.log");
+    writeFileSync(
+      fakeScipJava,
+      `#!/usr/bin/env bash
+set -euo pipefail
+out=""
+args=("$@")
+for ((i=0; i<\${#args[@]}; i++)); do
+  if [ "\${args[$i]}" = "--output" ]; then
+    out="\${args[$((i+1))]}"
+  fi
+done
+echo "GRADLE_OPTS=\${GRADLE_OPTS:-}" >> ${JSON.stringify(envLog)}
+printf 'fake-jvm-scip' > "$out"
+`,
+    );
+    chmodSync(fakeScipJava, 0o755);
+
+    // 1. Default GRADLE_OPTS when unset + setup_command executes before indexing.
+    const env1 = {
+      ...process.env,
+      CODEINTEL_DRY_RUN: "1",
+      INPUT_USE_LOCAL_CACHES: "false",
+      INPUT_SETUP_COMMAND: "echo SETUP_RAN_OK",
+      CODEINTEL_SCIP_JAVA_BIN: fakeScipJava,
+    };
+    delete env1.GRADLE_OPTS;
+    const res1 = await runBashAsync(jvmScriptPath, { cwd: dir, env: env1 });
+    assert.equal(res1.status, 0, res1.stderr + res1.stdout);
+    assert.match(res1.stdout, /SETUP_RAN_OK/);
+    const line1 = readFileSync(envLog, "utf8").trim();
+    if (existsSync("/etc/ssl/certs/java/cacerts")) {
+      assert.match(line1, /-Djavax\.net\.ssl\.trustStore=\/etc\/ssl\/certs\/java\/cacerts/);
+    }
+
+    // 2. Explicit caller javax.net.ssl.trustStore in GRADLE_OPTS is never overwritten or duplicated.
+    writeFileSync(envLog, "");
+    const res2 = await runBashAsync(jvmScriptPath, {
+      cwd: dir,
+      env: {
+        ...env1,
+        GRADLE_OPTS: "-Xmx2g -Djavax.net.ssl.trustStore=/custom/cacerts",
+      },
+    });
+    assert.equal(res2.status, 0, res2.stderr + res2.stdout);
+    assert.equal(
+      readFileSync(envLog, "utf8").trim(),
+      "GRADLE_OPTS=-Xmx2g -Djavax.net.ssl.trustStore=/custom/cacerts",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const rustScriptPath = fileURLToPath(new URL("../scripts/codeintel-scip-rust.sh", import.meta.url));
+const rustTemplatePath = fileURLToPath(new URL("../codeintel-scip-rust.yaml", import.meta.url));
+
+test("codeintel-scip-rust.yaml template matches conventions and scripts/codeintel-scip-rust.sh passes syntax check", () => {
+  assert.ok(existsSync(rustTemplatePath), "codeintel-scip-rust.yaml must exist");
+  assert.ok(existsSync(rustScriptPath), "scripts/codeintel-scip-rust.sh must exist");
+
+  const yaml = readFileSync(rustTemplatePath, "utf8");
+  assert.match(yaml, /^version:\s*1$/m);
+  for (const inputName of [
+    "slice:",
+    "workdir:",
+    "path_prefix:",
+    "full_index:",
+    "setup_command:",
+    "rust_analyzer_args:",
+    "indexer_version:",
+    "server_addr:",
+    "gs_bin:",
+  ]) {
+    assert.ok(yaml.includes(`  ${inputName}`), `expected input ${inputName} in codeintel-scip-rust.yaml`);
+  }
+  assert.match(yaml, /script:\s*scripts\/codeintel-scip-rust\.sh/);
+  assert.match(yaml, /\.rust-analyzer-cache/);
+
+  const bashCheck = spawnSync("bash", ["-n", rustScriptPath], { encoding: "utf8" });
+  assert.equal(bashCheck.status, 0, bashCheck.stderr);
+});
+
+test("codeintel-scip-rust.sh dry-run planning handles early-cutoff noop, non-Rust noop, Cargo.toml/Cargo.lock/build.rs triggers, and full_index", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-rust-plan-"));
+  try {
+    const fakeRA = join(dir, "fake-rust-analyzer");
+    const callLog = join(dir, "ra-calls.log");
+    const setupLog = join(dir, "setup.log");
+    const latestFile = join(dir, "latest.json");
+    const outFile = join(dir, "outputs.txt");
+    const dryOut = join(dir, "dry-out.scip.gz");
+
+    writeFileSync(
+      fakeRA,
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "--version" ]; then
+  echo "rust-analyzer 0.3.2290-standalone (abc123456 2026-12-14)"
+  exit 0
+fi
+out=""
+args=("$@")
+for ((i=0; i<\${#args[@]}; i++)); do
+  if [ "\${args[$i]}" = "--output" ]; then
+    out="\${args[$((i+1))]}"
+  fi
+done
+echo "$*" >> ${JSON.stringify(callLog)}
+printf 'MOCK_RUST_SCIP_BYTES' > "$out"
+`,
+    );
+    chmodSync(fakeRA, 0o755);
+
+    const runPlanCase = async (latestPayload, extraEnv = {}) => {
+      writeFileSync(callLog, "");
+      writeFileSync(setupLog, "");
+      writeFileSync(outFile, "");
+      rmSync(dryOut, { force: true });
+      if (latestPayload === null) {
+        rmSync(latestFile, { force: true });
+      } else {
+        writeFileSync(latestFile, JSON.stringify(latestPayload));
+      }
+      const res = await runBashAsync(rustScriptPath, {
+        cwd: dir,
+        env: {
+          ...process.env,
+          CODEINTEL_DRY_RUN: "1",
+          CODEINTEL_DRY_RUN_OUT: dryOut,
+          CODEINTEL_RUST_ANALYZER_BIN: fakeRA,
+          CODEINTEL_LATEST_JSON_FILE: latestFile,
+          GITSLICE_OUTPUT: outFile,
+          INPUT_SLICE: "acme/repo",
+          INPUT_PATH_PREFIX: "crates",
+          INPUT_SETUP_COMMAND: `echo setup-ran >> ${JSON.stringify(setupLog)}`,
+          ...extraEnv,
+        },
+      });
+      const outputs = Object.fromEntries(
+        readFileSync(outFile, "utf8")
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => {
+            const idx = line.indexOf("=");
+            return [line.slice(0, idx), line.slice(idx + 1)];
+          }),
+      );
+      return {
+        res,
+        outputs,
+        raCalls: readFileSync(callLog, "utf8").trim(),
+        setupRan: readFileSync(setupLog, "utf8").trim().length > 0,
+      };
+    };
+
+    const baseIndex = {
+      id: "ci_base_rust_1",
+      slice: "acme/repo",
+      commit_id: "sha256:base1111",
+      indexer_name: "rust-analyzer",
+      document_count: 55,
+      symbol_count: 420,
+      occurrence_count: 1900,
+    };
+
+    // 1. No previous index -> full mode.
+    const cold = await runPlanCase(null);
+    assert.equal(cold.res.status, 0, cold.res.stderr + cold.res.stdout);
+    assert.match(cold.res.stdout, /mode=full/);
+    assert.equal(cold.outputs.mode, "full");
+    assert.equal(cold.setupRan, true);
+    assert.match(cold.raCalls, /^scip \. --output /);
+    assert.equal(gunzipSync(readFileSync(dryOut)).toString("utf8"), "MOCK_RUST_SCIP_BYTES");
+
+    // 2. Non-Rust changes only -> noop skip without running setup or rust-analyzer.
+    const nonRust = await runPlanCase({
+      index: baseIndex,
+      diff: {
+        base_commit_id: "sha256:base1111",
+        head_commit_id: "sha256:head2222",
+        changed_paths: ["turbo/apps/web/src/App.tsx", "crates/README.md", "android/Main.kt"],
+        deleted_paths: ["docs/old.md"],
+        api_changed_paths: ["turbo/apps/web/src/App.tsx"],
+        api_unchanged_paths: [],
+        truncated: false,
+      },
+    });
+    assert.equal(nonRust.res.status, 0, nonRust.res.stderr + nonRust.res.stdout);
+    assert.match(nonRust.res.stdout, /mode=noop/);
+    assert.equal(nonRust.outputs.mode, "noop");
+    assert.equal(nonRust.outputs.index_id, "ci_base_rust_1");
+    assert.equal(nonRust.outputs.indexer_name, "rust-analyzer");
+    assert.equal(nonRust.outputs.document_count, "55");
+    assert.equal(nonRust.raCalls, "");
+    assert.equal(nonRust.setupRan, false);
+
+    // 3. CodeIntel v3 early-cutoff: body-only .rs edits (all in api_unchanged_paths) -> noop skip!
+    const bodyOnly = await runPlanCase({
+      index: baseIndex,
+      diff: {
+        base_commit_id: "sha256:base1111",
+        head_commit_id: "sha256:head3333",
+        changed_paths: ["crates/runner/src/lib.rs", "crates/types/src/util.rs", "README.md"],
+        deleted_paths: [],
+        api_changed_paths: [],
+        api_unchanged_paths: ["crates/runner/src/lib.rs", "crates/types/src/util.rs"],
+        truncated: false,
+      },
+    });
+    assert.equal(bodyOnly.res.status, 0, bodyOnly.res.stderr + bodyOnly.res.stdout);
+    assert.match(bodyOnly.res.stdout, /mode=noop/);
+    assert.match(bodyOnly.res.stdout, /early-cutoff/);
+    assert.equal(bodyOnly.outputs.mode, "noop");
+    assert.equal(bodyOnly.outputs.index_id, "ci_base_rust_1");
+    assert.equal(bodyOnly.raCalls, "");
+    assert.equal(bodyOnly.setupRan, false);
+
+    // 4. Cargo.toml change triggers full index (defense in depth even if in api_unchanged_paths).
+    const cargoToml = await runPlanCase({
+      index: baseIndex,
+      diff: {
+        base_commit_id: "sha256:base1111",
+        head_commit_id: "sha256:head4444",
+        changed_paths: ["crates/runner/Cargo.toml", "crates/runner/src/lib.rs"],
+        deleted_paths: [],
+        api_changed_paths: [],
+        api_unchanged_paths: ["crates/runner/Cargo.toml", "crates/runner/src/lib.rs"],
+        truncated: false,
+      },
+    });
+    assert.equal(cargoToml.res.status, 0, cargoToml.res.stderr + cargoToml.res.stdout);
+    assert.match(cargoToml.res.stdout, /mode=full/);
+    assert.match(cargoToml.res.stdout, /Cargo\.toml/);
+    assert.equal(cargoToml.outputs.mode, "full");
+    assert.match(cargoToml.raCalls, /^scip \. --output /);
+
+    // 5. Cargo.lock and build.rs changes also trigger full index.
+    for (const cfgPath of ["crates/Cargo.lock", "crates/runner/build.rs", "crates/.cargo/config.toml", "crates/rust-toolchain.toml"]) {
+      const cfgRes = await runPlanCase({
+        index: baseIndex,
+        diff: {
+          base_commit_id: "sha256:base1111",
+          head_commit_id: "sha256:head5555",
+          changed_paths: [cfgPath],
+          deleted_paths: [],
+          api_changed_paths: [],
+          api_unchanged_paths: [cfgPath],
+          truncated: false,
+        },
+      });
+      assert.equal(cfgRes.res.status, 0, `${cfgPath}: ${cfgRes.res.stderr}${cfgRes.res.stdout}`);
+      assert.match(cfgRes.res.stdout, /mode=full/, `${cfgPath} must trigger full index`);
+      assert.equal(cfgRes.outputs.mode, "full");
+    }
+
+    // 6. API-changed .rs edit triggers full index.
+    const apiChanged = await runPlanCase({
+      index: baseIndex,
+      diff: {
+        base_commit_id: "sha256:base1111",
+        head_commit_id: "sha256:head6666",
+        changed_paths: ["crates/runner/src/lib.rs"],
+        deleted_paths: [],
+        api_changed_paths: ["crates/runner/src/lib.rs"],
+        api_unchanged_paths: [],
+        truncated: false,
+      },
+    });
+    assert.equal(apiChanged.res.status, 0, apiChanged.res.stderr + apiChanged.res.stdout);
+    assert.match(apiChanged.res.stdout, /mode=full/);
+    assert.match(apiChanged.raCalls, /^scip \. --output /);
+
+    // 7. full_index=true overrides early-cutoff noop.
+    const forced = await runPlanCase(
+      {
+        index: baseIndex,
+        diff: {
+          base_commit_id: "sha256:base1111",
+          head_commit_id: "sha256:head7777",
+          changed_paths: ["crates/runner/src/lib.rs"],
+          deleted_paths: [],
+          api_changed_paths: [],
+          api_unchanged_paths: ["crates/runner/src/lib.rs"],
+          truncated: false,
+        },
+      },
+      { INPUT_FULL_INDEX: "true" },
+    );
+    assert.equal(forced.res.status, 0, forced.res.stderr + forced.res.stdout);
+    assert.match(forced.res.stdout, /mode=full/);
+    assert.match(forced.raCalls, /^scip \. --output /);
+
+    // 8. Legacy server omitting api_changed_paths / api_unchanged_paths still indexes .rs changes.
+    const legacy = await runPlanCase({
+      index: baseIndex,
+      diff: {
+        base_commit_id: "sha256:base1111",
+        head_commit_id: "sha256:head8888",
+        changed_paths: ["crates/runner/src/lib.rs"],
+        deleted_paths: [],
+        truncated: false,
+      },
+    });
+    assert.equal(legacy.res.status, 0, legacy.res.stderr + legacy.res.stdout);
+    assert.match(legacy.res.stdout, /mode=full/);
+    assert.match(legacy.raCalls, /^scip \. --output /);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("codeintel-scip-rust.sh runs mock rust-analyzer, isolates CARGO_HOME, uploads gzipped SCIP via bridge, and handles delete_only & 404 fallback", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-rust-bridge-"));
+  const bridgeReqs = [];
+  let latestResponse = { index: null };
+  let postStatusOverride = 200;
+
+  const bridgeServer = await startMockHttpServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      bridgeReqs.push({
+        method: req.method,
+        path: url.pathname,
+        query: Object.fromEntries(url.searchParams.entries()),
+        deletePaths: url.searchParams.getAll("delete_path"),
+        contentType: req.headers["content-type"] || "",
+        body,
+      });
+      if (req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(latestResponse));
+        return;
+      }
+      if (postStatusOverride !== 200) {
+        const status = postStatusOverride;
+        postStatusOverride = 200;
+        res.writeHead(status, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: `override ${status}` }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "ci_rust_new_1",
+          slice: "acme/crates",
+          commit_id: "sha256:rustnew1234",
+          indexer_name: "rust-analyzer",
+          document_count: 64,
+          symbol_count: 512,
+          occurrence_count: 2048,
+        }),
+      );
+    });
+  });
+
+  try {
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    mkdirSync(join(dir, ".cargo-home"));
+    const callLog = join(dir, "ra-calls.log");
+    const gsAutoLog = join(dir, "gs-auto.jsonl");
+
+    writeFileSync(
+      join(binDir, "rust-analyzer"),
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "--version" ]; then
+  echo "rust-analyzer 0.3.2290-standalone (deadbeef 2026-12-14)"
+  exit 0
+fi
+out=""
+args=("$@")
+for ((i=0; i<\${#args[@]}; i++)); do
+  if [ "\${args[$i]}" = "--output" ]; then
+    out="\${args[$((i+1))]}"
+  fi
+done
+echo "CARGO_HOME=\${CARGO_HOME:-} ARGS=$*" >> ${JSON.stringify(callLog)}
+printf 'RUST_SCIP_PROTOBUF_PAYLOAD' > "$out"
+`,
+    );
+    chmodSync(join(binDir, "rust-analyzer"), 0o755);
+
+    writeFileSync(
+      join(binDir, "gs-auto"),
+      `#!/usr/bin/env bash
+node -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "$@" >> ${JSON.stringify(gsAutoLog)}
+if [ "$1" = "artifact" ] && [ "$2" = "upload" ]; then
+  echo '{"id":"art_rs_1","name":"codeintel-rust.scip.gz","codeintel":{"id":"ci_rust_art_1","slice":"acme/crates","commit_id":"sha256:art111","indexer_name":"rust-analyzer","document_count":12,"symbol_count":90,"occurrence_count":300}}'
+fi
+`,
+    );
+    chmodSync(join(binDir, "gs-auto"), 0o755);
+
+    const baseEnv = {
+      ...process.env,
+      PATH: `${binDir}:${process.env.PATH}`,
+      GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+      INPUT_SLICE: "acme/crates",
+      INPUT_PATH_PREFIX: "crates",
+      INPUT_RUST_ANALYZER_ARGS: "--exclude-vendored-libraries",
+    };
+    delete baseEnv.CARGO_HOME;
+    delete baseEnv.GITSLICE_OUTPUT;
+
+    // 1. Full upload via POST /codeintel with gzip payload, indexer, indexer_version, path_prefix, slice.
+    const fullRes = await runBashAsync(rustScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(fullRes.status, 0, fullRes.stderr + fullRes.stdout);
+    assert.equal(bridgeReqs.length, 2);
+    assert.equal(bridgeReqs[0].method, "GET");
+    assert.equal(bridgeReqs[0].query.indexer, "rust-analyzer");
+    assert.equal(bridgeReqs[0].query.path_prefix, "crates");
+    assert.equal(bridgeReqs[1].method, "POST");
+    assert.equal(bridgeReqs[1].path, "/codeintel");
+    assert.equal(bridgeReqs[1].contentType, "application/gzip");
+    assert.equal(bridgeReqs[1].query.indexer, "rust-analyzer");
+    assert.equal(bridgeReqs[1].query.indexer_version, "0.3.2290-standalone");
+    assert.equal(bridgeReqs[1].query.path_prefix, "crates");
+    assert.equal(bridgeReqs[1].query.slice, "acme/crates");
+    assert.equal(gunzipSync(bridgeReqs[1].body).toString("utf8"), "RUST_SCIP_PROTOBUF_PAYLOAD");
+
+    const raLog = readFileSync(callLog, "utf8").trim();
+    assert.ok(raLog.includes(`CARGO_HOME=${join(dir, ".cargo-home")}`), `expected isolated CARGO_HOME in: ${raLog}`);
+    assert.match(raLog, /ARGS=scip \. --output .* --exclude-vendored-libraries$/);
+
+    const gsAutoCalls = readGsAutoCalls(gsAutoLog);
+    assert.ok(gsAutoCalls.some((c) => c[0] === "set-output" && c[1] === "index_id" && c[2] === "ci_rust_new_1"));
+    assert.ok(gsAutoCalls.some((c) => c[0] === "set-output" && c[1] === "mode" && c[2] === "full"));
+
+    // 2. Delete-only when only .rs files are deleted (rust-analyzer must NOT run).
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = {
+      index: { id: "ci_rust_base", commit_id: "sha256:c1" },
+      diff: {
+        base_commit_id: "sha256:c1",
+        head_commit_id: "sha256:c2",
+        changed_paths: [],
+        deleted_paths: ["crates/old_mod/src/legacy.rs"],
+        api_changed_paths: [],
+        api_unchanged_paths: [],
+        truncated: false,
+      },
+    };
+    const delRes = await runBashAsync(rustScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(delRes.status, 0, delRes.stderr + delRes.stdout);
+    assert.match(delRes.stdout, /mode=delete_only/);
+    assert.equal(readFileSync(callLog, "utf8").trim(), "");
+    assert.equal(bridgeReqs.length, 2);
+    assert.equal(bridgeReqs[1].query.base_index_id, "ci_rust_base");
+    assert.deepEqual(bridgeReqs[1].deletePaths, ["old_mod/src/legacy.rs"]);
+
+    // 3. HTTP 412 on delete_only falls back to full rust-analyzer index.
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    postStatusOverride = 412;
+    const fbRes = await runBashAsync(rustScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(fbRes.status, 0, fbRes.stderr + fbRes.stdout);
+    assert.equal(bridgeReqs.length, 3);
+    assert.match(readFileSync(callLog, "utf8").trim(), /ARGS=scip \./);
+    assert.equal(bridgeReqs[2].query.base_index_id, undefined);
+
+    // 4. Fallback to gs-auto artifact upload codeintel-rust.scip.gz when POST /codeintel returns 404.
+    bridgeReqs.length = 0;
+    writeFileSync(gsAutoLog, "");
+    latestResponse = { index: null };
+    postStatusOverride = 404;
+    const artRes = await runBashAsync(rustScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(artRes.status, 0, artRes.stderr + artRes.stdout);
+    const artCalls = readGsAutoCalls(gsAutoLog);
+    assert.ok(artCalls.some((c) => c[0] === "artifact" && c[1] === "upload" && c[2] === "codeintel-rust.scip.gz"));
+    assert.ok(artCalls.some((c) => c[0] === "set-output" && c[1] === "index_id" && c[2] === "ci_rust_art_1"));
+  } finally {
+    await bridgeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("codeintel-scip-rust.sh downloads and caches rust-analyzer when PATH has a non-functional rustup shim, and validates inputs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-rust-dl-"));
+  const downloadReqs = [];
+
+  const mockBinaryScript = `#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "--version" ]; then
+  echo "rust-analyzer 0.3.2290-standalone (cached 2026-12-14)"
+  exit 0
+fi
+out=""
+args=("$@")
+for ((i=0; i<\${#args[@]}; i++)); do
+  if [ "\${args[$i]}" = "--output" ]; then
+    out="\${args[$((i+1))]}"
+  fi
+done
+printf 'DOWNLOADED_RA_SCIP' > "$out"
+`;
+  const mockGz = gzipSync(Buffer.from(mockBinaryScript, "utf8"));
+
+  const releaseServer = await startMockHttpServer((req, res) => {
+    downloadReqs.push(req.url);
+    res.writeHead(200, { "Content-Type": "application/gzip" });
+    res.end(mockGz);
+  });
+
+  try {
+    const shimBinDir = join(dir, "shim-bin");
+    mkdirSync(shimBinDir);
+    // Simulate rustup proxy shim that exists on PATH but fails --version because rust-analyzer component isn't installed.
+    writeFileSync(
+      join(shimBinDir, "rust-analyzer"),
+      `#!/usr/bin/env bash
+echo "error: Unknown binary 'rust-analyzer' in official toolchain" >&2
+exit 1
+`,
+    );
+    chmodSync(join(shimBinDir, "rust-analyzer"), 0o755);
+
+    const cacheDir = join(dir, ".rust-analyzer-cache");
+    const env = {
+      ...process.env,
+      PATH: `${shimBinDir}:/usr/bin:/bin`,
+      CODEINTEL_DRY_RUN: "1",
+      CODEINTEL_RA_RELEASES_BASE: releaseServer.baseUrl,
+      CODEINTEL_RA_CACHE_DIR: cacheDir,
+      INPUT_INDEXER_VERSION: "2026-12-14",
+    };
+    delete env.CARGO_HOME;
+    delete env.GITSLICE_BRIDGE_URL;
+    delete env.GS_CODEINTEL_TOKEN;
+    delete env.GS_TOKEN;
+
+    // 1. Cold run: ignores broken rustup shim, downloads & decompresses release binary, caches it.
+    const coldRes = await runBashAsync(rustScriptPath, { cwd: dir, env });
+    assert.equal(coldRes.status, 0, coldRes.stderr + coldRes.stdout);
+    assert.equal(downloadReqs.length, 1);
+    assert.match(downloadReqs[0], /^\/download\/2026-12-14\/rust-analyzer-(x86_64|aarch64)-(unknown-linux-gnu|apple-darwin)\.gz$/);
+    assert.equal(readFileSync(join(cacheDir, ".version"), "utf8").trim(), "2026-12-14");
+
+    // 2. Warm run: reuses cached rust-analyzer with zero downloads.
+    const warmRes = await runBashAsync(rustScriptPath, { cwd: dir, env });
+    assert.equal(warmRes.status, 0, warmRes.stderr + warmRes.stdout);
+    assert.equal(downloadReqs.length, 1, "expected zero downloads on warm cache hit");
+    assert.match(warmRes.stdout, /reusing cached rust-analyzer@2026-12-14/);
+
+    // 3. Outside automation bridge without GS_CODEINTEL_TOKEN -> clean exit 0 skip.
+    const skipEnv = { ...env };
+    delete skipEnv.CODEINTEL_DRY_RUN;
+    const skipRes = await runBashAsync(rustScriptPath, { cwd: dir, env: skipEnv });
+    assert.equal(skipRes.status, 0, skipRes.stderr + skipRes.stdout);
+    assert.match(skipRes.stdout, /skipping SCIP upload/);
+
+    // 4. Rejects traversal in workdir and shell injection in indexer_version.
+    const badWorkdir = await runBashAsync(rustScriptPath, { cwd: dir, env: { ...env, INPUT_WORKDIR: "../escape" } });
+    assert.notEqual(badWorkdir.status, 0);
+    assert.match(badWorkdir.stderr, /relative path/);
+
+    const badVer = await runBashAsync(rustScriptPath, { cwd: dir, env: { ...env, INPUT_INDEXER_VERSION: "latest;id" } });
+    assert.notEqual(badVer.status, 0);
+    assert.match(badVer.stderr, /invalid indexer_version/);
+  } finally {
+    await releaseServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 
 
 
