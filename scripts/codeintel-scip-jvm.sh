@@ -213,7 +213,8 @@ elif [ "$FORCE_FULL" -eq 0 ] && [ "$DRY_RUN" != "1" ] && [ -n "$BRIDGE_URL" ] &&
   if [ -n "$SLICE" ]; then
     latest_q="${latest_q}&slice=$(url_encode "$SLICE")"
   fi
-  latest_code="$(curl -sS -o "$LATEST_JSON_FILE" -w '%{http_code}' "${BRIDGE_URL}/codeintel${latest_q}" 2>/dev/null || echo "000")"
+  latest_code="$(curl --noproxy '*' -sS -o "$LATEST_JSON_FILE" -w '%{http_code}' "${BRIDGE_URL}/codeintel${latest_q}" 2>/dev/null || true)"
+  [ -n "$latest_code" ] || latest_code="000"
   if [ "$latest_code" != "200" ]; then
     rm -f "$LATEST_JSON_FILE"
     PLAN_REASON="latest index endpoint returned HTTP ${latest_code}; falling back to full index"
@@ -602,18 +603,22 @@ upload_delta_via_bridge() {
   done
 
   local body_file="$TMP_DIR/delta-resp.json"
+  local err_file="$TMP_DIR/delta-err.txt"
   local http_code=""
+  : > "$body_file"
+  : > "$err_file"
   if [ -n "$upload_file" ]; then
-    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' \
+    http_code="$(curl --noproxy '*' -sS -H "Expect:" -o "$body_file" -w '%{http_code}' \
       -X POST \
       -H "Content-Type: application/gzip" \
       --data-binary "@$upload_file" \
-      "${BRIDGE_URL}/codeintel${q}" 2>/dev/null || echo "000")"
+      "${BRIDGE_URL}/codeintel${q}" 2>"$err_file" || true)"
   else
-    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' \
+    http_code="$(curl --noproxy '*' -sS -H "Expect:" -o "$body_file" -w '%{http_code}' \
       -X POST \
-      "${BRIDGE_URL}/codeintel${q}" 2>/dev/null || echo "000")"
+      "${BRIDGE_URL}/codeintel${q}" 2>"$err_file" || true)"
   fi
+  [ -n "$http_code" ] || http_code="000"
 
   if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
     emit_index_outputs_from_json "$(cat "$body_file")"
@@ -623,7 +628,10 @@ upload_delta_via_bridge() {
     echo "== delta upload base unavailable (HTTP ${http_code}); falling back to full index" >&2
     return 2
   fi
-  echo "delta SCIP upload failed (HTTP ${http_code}): $(cat "$body_file")" >&2
+  local detail
+  detail="$(cat "$body_file" 2>/dev/null || true)"
+  [ -n "$detail" ] || detail="$(cat "$err_file" 2>/dev/null || true)"
+  echo "delta SCIP upload failed (HTTP ${http_code}): ${detail}" >&2
   return 1
 }
 
@@ -652,13 +660,91 @@ if [ "$USE_LOCAL_CACHES" -eq 1 ] && [ "${CODEINTEL_USE_HOST_ENV:-0}" != "1" ]; t
   mkdir -p "$HOME" "$ANDROID_HOME" "$GRADLE_USER_HOME"
 fi
 
-if [ -r "/etc/ssl/certs/java/cacerts" ] && [ -s "/etc/ssl/certs/java/cacerts" ]; then
+# Propagate host/proxy CA bundles (SSL_CERT_FILE / CURL_CA_BUNDLE) into a
+# temporary Java trustStore so Gradle wrapper, Gradle plugins, and scip-java
+# trust the same CAs as curl/node/cargo even in non-root containers.
+# Only certificates missing from the base cacerts (by DER SHA-256) are imported,
+# keeping full-bundle checks under ~1s.
+JVM_TRUSTSTORE=""
+BASE_CACERTS=""
+for cand in "/etc/ssl/certs/java/cacerts" "${JAVA_HOME:-}/lib/security/cacerts"; do
+  if [ -n "$cand" ] && [ -r "$cand" ] && [ -s "$cand" ]; then
+    BASE_CACERTS="$cand"
+    break
+  fi
+done
+EXTRA_CA_PEM="${SSL_CERT_FILE:-${CURL_CA_BUNDLE:-}}"
+if [ -n "$EXTRA_CA_PEM" ] && [ -r "$EXTRA_CA_PEM" ] && [ -s "$EXTRA_CA_PEM" ] && [ -n "$BASE_CACERTS" ] && command -v keytool >/dev/null 2>&1; then
+  CA_SPLIT_DIR="$TMP_DIR/extra-ca"
+  mkdir -p "$CA_SPLIT_DIR"
+  EXISTING_FP_FILE="$TMP_DIR/base-cacerts-fp.txt"
+  keytool -list -keystore "$BASE_CACERTS" -storepass changeit > "$EXISTING_FP_FILE" 2>/dev/null || : > "$EXISTING_FP_FILE"
+  MISSING_COUNT="$(python3 - "$EXTRA_CA_PEM" "$EXISTING_FP_FILE" "$CA_SPLIT_DIR" <<'PY' || echo 0
+import base64, hashlib, os, re, sys
+pem = open(sys.argv[1], "r", encoding="utf-8", errors="ignore").read()
+listing = open(sys.argv[2], "r", encoding="utf-8", errors="ignore").read()
+existing = set()
+for m in re.findall(r"(?:[0-9A-Fa-f]{2}:){31}[0-9A-Fa-f]{2}", listing):
+    existing.add(m.replace(":", "").lower())
+blocks = re.findall(r"-----BEGIN CERTIFICATE-----(.*?)-----END CERTIFICATE-----", pem, flags=re.S)
+missing = 0
+for idx, body in enumerate(blocks):
+    try:
+        der = base64.b64decode("".join(body.split()), validate=False)
+    except Exception:
+        continue
+    fp = hashlib.sha256(der).hexdigest().lower()
+    if fp in existing:
+        continue
+    existing.add(fp)
+    with open(os.path.join(sys.argv[3], f"ca-{missing}.pem"), "w", encoding="utf-8") as f:
+        f.write("-----BEGIN CERTIFICATE-----\n" + body.strip() + "\n-----END CERTIFICATE-----\n")
+    missing += 1
+print(missing)
+PY
+)"
+  if [ "${MISSING_COUNT:-0}" -gt 0 ]; then
+    TMP_CACERTS="$TMP_DIR/cacerts"
+    cp "$BASE_CACERTS" "$TMP_CACERTS"
+    chmod 0644 "$TMP_CACERTS"
+    imported_ca=0
+    for pem_file in "$CA_SPLIT_DIR"/ca-*.pem; do
+      [ -f "$pem_file" ] || continue
+      alias_name="gitslice-extra-$(basename "$pem_file" .pem)"
+      if keytool -importcert -noprompt -trustcacerts \
+        -keystore "$TMP_CACERTS" -storepass changeit \
+        -alias "$alias_name" -file "$pem_file" >/dev/null 2>&1; then
+        imported_ca=$((imported_ca + 1))
+      fi
+    done
+    if [ "$imported_ca" -gt 0 ]; then
+      JVM_TRUSTSTORE="$TMP_CACERTS"
+      echo "== JVM TLS: imported ${imported_ca} missing CA cert(s) from ${EXTRA_CA_PEM} into temporary trustStore"
+    fi
+  fi
+fi
+if [ -z "$JVM_TRUSTSTORE" ] && [ -r "/etc/ssl/certs/java/cacerts" ] && [ -s "/etc/ssl/certs/java/cacerts" ]; then
+  JVM_TRUSTSTORE="/etc/ssl/certs/java/cacerts"
+fi
+if [ -n "$JVM_TRUSTSTORE" ]; then
   case " ${GRADLE_OPTS:-} " in
     *"javax.net.ssl.trustStore"*) ;;
     *)
-      export GRADLE_OPTS="${GRADLE_OPTS:+${GRADLE_OPTS} }-Djavax.net.ssl.trustStore=/etc/ssl/certs/java/cacerts"
+      if [ "$JVM_TRUSTSTORE" = "/etc/ssl/certs/java/cacerts" ]; then
+        export GRADLE_OPTS="${GRADLE_OPTS:+${GRADLE_OPTS} }-Djavax.net.ssl.trustStore=${JVM_TRUSTSTORE}"
+      else
+        export GRADLE_OPTS="${GRADLE_OPTS:+${GRADLE_OPTS} }-Djavax.net.ssl.trustStore=${JVM_TRUSTSTORE} -Djavax.net.ssl.trustStorePassword=changeit"
+      fi
       ;;
   esac
+  if [ "$JVM_TRUSTSTORE" != "/etc/ssl/certs/java/cacerts" ]; then
+    case " ${JAVA_TOOL_OPTIONS:-} " in
+      *"javax.net.ssl.trustStore"*) ;;
+      *)
+        export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:+${JAVA_TOOL_OPTIONS} }-Djavax.net.ssl.trustStore=${JVM_TRUSTSTORE} -Djavax.net.ssl.trustStorePassword=changeit"
+        ;;
+    esac
+  fi
 fi
 
 if ! git -C "$WORK_ABS" rev-parse HEAD >/dev/null 2>&1; then
@@ -761,21 +847,31 @@ upload_full_via_bridge() {
     q="${q}&slice=$(url_encode "$SLICE")"
   fi
   local body_file="$TMP_DIR/upload-resp.json"
+  local err_file="$TMP_DIR/upload-err.txt"
   local http_code=""
+  local detail=""
 
   if [ -n "$BRIDGE_URL" ] && command -v curl >/dev/null 2>&1; then
-    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' \
+    : > "$body_file"
+    : > "$err_file"
+    http_code="$(curl --noproxy '*' -sS -H "Expect:" -o "$body_file" -w '%{http_code}' \
       -X POST \
       -H "Content-Type: application/gzip" \
       --data-binary "@$upload_file" \
-      "${BRIDGE_URL}/codeintel${q}" 2>/dev/null || echo "000")"
+      "${BRIDGE_URL}/codeintel${q}" 2>"$err_file" || true)"
+    [ -n "$http_code" ] || http_code="000"
     if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
       emit_index_outputs_from_json "$(cat "$body_file")"
       return 0
     fi
+    detail="$(cat "$body_file" 2>/dev/null || true)"
+    [ -n "$detail" ] || detail="$(cat "$err_file" 2>/dev/null || true)"
     if [ "$http_code" != "404" ] && [ "$http_code" != "000" ]; then
-      echo "run-scoped SCIP upload failed (HTTP ${http_code}): $(cat "$body_file")" >&2
+      echo "run-scoped SCIP upload failed (HTTP ${http_code}): ${detail}" >&2
       return 1
+    fi
+    if [ "$http_code" = "000" ] && [ -n "$detail" ]; then
+      echo "== /codeintel bridge POST failed (${detail}); trying fallback" >&2
     fi
   fi
 
@@ -788,16 +884,21 @@ upload_full_via_bridge() {
   fi
 
   if [ -n "$BRIDGE_URL" ] && command -v curl >/dev/null 2>&1; then
-    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' \
+    : > "$body_file"
+    : > "$err_file"
+    http_code="$(curl --noproxy '*' -sS -H "Expect:" -o "$body_file" -w '%{http_code}' \
       -X PUT \
       -H "Content-Type: application/octet-stream" \
       --data-binary "@$upload_file" \
-      "${BRIDGE_URL}/artifacts/${art_name}${q}")"
+      "${BRIDGE_URL}/artifacts/${art_name}${q}" 2>"$err_file" || true)"
+    [ -n "$http_code" ] || http_code="000"
     if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
       emit_index_outputs_from_json "$(cat "$body_file")"
       return 0
     fi
-    echo "SCIP artifact upload failed (HTTP ${http_code}): $(cat "$body_file")" >&2
+    detail="$(cat "$body_file" 2>/dev/null || true)"
+    [ -n "$detail" ] || detail="$(cat "$err_file" 2>/dev/null || true)"
+    echo "SCIP artifact upload failed (HTTP ${http_code}): ${detail}" >&2
     return 1
   fi
 

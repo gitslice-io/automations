@@ -202,7 +202,8 @@ elif [ "$FORCE_FULL" -eq 0 ] && [ "$DRY_RUN" != "1" ] && [ -n "$BRIDGE_URL" ] &&
   if [ -n "$SLICE" ]; then
     latest_q="${latest_q}&slice=$(url_encode "$SLICE")"
   fi
-  latest_code="$(curl -sS -o "$LATEST_JSON_FILE" -w '%{http_code}' "${BRIDGE_URL}/codeintel${latest_q}" 2>/dev/null || echo "000")"
+  latest_code="$(curl --noproxy '*' -sS -o "$LATEST_JSON_FILE" -w '%{http_code}' "${BRIDGE_URL}/codeintel${latest_q}" 2>/dev/null || true)"
+  [ -n "$latest_code" ] || latest_code="000"
   if [ "$latest_code" != "200" ]; then
     rm -f "$LATEST_JSON_FILE"
     PLAN_REASON="latest index endpoint returned HTTP ${latest_code}; falling back to full index"
@@ -431,18 +432,22 @@ upload_delta_via_bridge() {
   done
 
   local body_file="$TMP_DIR/delta-resp.json"
+  local err_file="$TMP_DIR/delta-err.txt"
   local http_code=""
+  : > "$body_file"
+  : > "$err_file"
   if [ -n "$upload_file" ]; then
-    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' \
+    http_code="$(curl --noproxy '*' -sS -H "Expect:" -o "$body_file" -w '%{http_code}' \
       -X POST \
       -H "Content-Type: application/gzip" \
       --data-binary "@$upload_file" \
-      "${BRIDGE_URL}/codeintel${q}" 2>/dev/null || echo "000")"
+      "${BRIDGE_URL}/codeintel${q}" 2>"$err_file" || true)"
   else
-    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' \
+    http_code="$(curl --noproxy '*' -sS -H "Expect:" -o "$body_file" -w '%{http_code}' \
       -X POST \
-      "${BRIDGE_URL}/codeintel${q}" 2>/dev/null || echo "000")"
+      "${BRIDGE_URL}/codeintel${q}" 2>"$err_file" || true)"
   fi
+  [ -n "$http_code" ] || http_code="000"
 
   if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
     emit_index_outputs_from_json "$(cat "$body_file")"
@@ -452,7 +457,12 @@ upload_delta_via_bridge() {
     echo "== delta upload base unavailable (HTTP ${http_code}); falling back to full index" >&2
     return 2
   fi
-  echo "delta SCIP upload failed (HTTP ${http_code}): $(cat "$body_file")" >&2
+  local detail
+  detail="$(cat "$body_file" 2>/dev/null || true)"
+  if [ -z "$detail" ]; then
+    detail="$(cat "$err_file" 2>/dev/null || true)"
+  fi
+  echo "delta SCIP upload failed (HTTP ${http_code}): ${detail}" >&2
   return 1
 }
 
@@ -690,21 +700,31 @@ upload_full_via_bridge() {
     q="${q}&slice=$(url_encode "$SLICE")"
   fi
   local body_file="$TMP_DIR/upload-resp.json"
+  local err_file="$TMP_DIR/upload-err.txt"
   local http_code=""
+  local detail=""
 
   if [ -n "$BRIDGE_URL" ] && command -v curl >/dev/null 2>&1; then
-    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' \
+    : > "$body_file"
+    : > "$err_file"
+    http_code="$(curl --noproxy '*' -sS -H "Expect:" -o "$body_file" -w '%{http_code}' \
       -X POST \
       -H "Content-Type: application/gzip" \
       --data-binary "@$upload_file" \
-      "${BRIDGE_URL}/codeintel${q}" 2>/dev/null || echo "000")"
+      "${BRIDGE_URL}/codeintel${q}" 2>"$err_file" || true)"
+    [ -n "$http_code" ] || http_code="000"
     if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
       emit_index_outputs_from_json "$(cat "$body_file")"
       return 0
     fi
+    detail="$(cat "$body_file" 2>/dev/null || true)"
+    [ -n "$detail" ] || detail="$(cat "$err_file" 2>/dev/null || true)"
     if [ "$http_code" != "404" ] && [ "$http_code" != "000" ]; then
-      echo "run-scoped SCIP upload failed (HTTP ${http_code}): $(cat "$body_file")" >&2
+      echo "run-scoped SCIP upload failed (HTTP ${http_code}): ${detail}" >&2
       return 1
+    fi
+    if [ "$http_code" = "000" ] && [ -n "$detail" ]; then
+      echo "== /codeintel bridge POST failed (${detail}); trying fallback" >&2
     fi
   fi
 
@@ -717,16 +737,21 @@ upload_full_via_bridge() {
   fi
 
   if [ -n "$BRIDGE_URL" ] && command -v curl >/dev/null 2>&1; then
-    http_code="$(curl -sS -o "$body_file" -w '%{http_code}' \
+    : > "$body_file"
+    : > "$err_file"
+    http_code="$(curl --noproxy '*' -sS -H "Expect:" -o "$body_file" -w '%{http_code}' \
       -X PUT \
       -H "Content-Type: application/octet-stream" \
       --data-binary "@$upload_file" \
-      "${BRIDGE_URL}/artifacts/${art_name}${q}")"
+      "${BRIDGE_URL}/artifacts/${art_name}${q}" 2>"$err_file" || true)"
+    [ -n "$http_code" ] || http_code="000"
     if [ "$http_code" -ge 200 ] && [ "$http_code" -lt 300 ]; then
       emit_index_outputs_from_json "$(cat "$body_file")"
       return 0
     fi
-    echo "SCIP artifact upload failed (HTTP ${http_code}): $(cat "$body_file")" >&2
+    detail="$(cat "$body_file" 2>/dev/null || true)"
+    [ -n "$detail" ] || detail="$(cat "$err_file" 2>/dev/null || true)"
+    echo "SCIP artifact upload failed (HTTP ${http_code}): ${detail}" >&2
     return 1
   fi
 
