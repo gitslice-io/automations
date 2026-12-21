@@ -2799,6 +2799,492 @@ exit 1
   }
 });
 
+// ---------------------------------------------------------------------------
+// codeintel-scip-swift tests
+// ---------------------------------------------------------------------------
+
+const swiftScriptPath = fileURLToPath(new URL("../scripts/codeintel-scip-swift.sh", import.meta.url));
+const swiftTemplatePath = fileURLToPath(new URL("../codeintel-scip-swift.yaml", import.meta.url));
+
+test("codeintel-scip-swift.yaml template matches conventions and scripts/codeintel-scip-swift.sh passes syntax check", () => {
+  assert.ok(existsSync(swiftTemplatePath), "codeintel-scip-swift.yaml must exist");
+  assert.ok(existsSync(swiftScriptPath), "scripts/codeintel-scip-swift.sh must exist");
+
+  const yaml = readFileSync(swiftTemplatePath, "utf8");
+  for (const inputName of [
+    "slice:",
+    "workdir:",
+    "path_prefix:",
+    "build_tool:",
+    "scheme:",
+    "destination:",
+    "configuration:",
+    "full_index:",
+    "index_only:",
+    "cache_dir:",
+    "setup_command:",
+    "scip_swift_args:",
+    "indexer_version:",
+    "server_addr:",
+    "gs_bin:",
+  ]) {
+    assert.ok(yaml.includes(`  ${inputName}`), `expected input ${inputName} in codeintel-scip-swift.yaml`);
+  }
+  assert.match(yaml, /runs_on:\s*\[macos\]/);
+  assert.doesNotMatch(yaml, /^\s*image:/m);
+  assert.match(yaml, /script:\s*scripts\/codeintel-scip-swift\.sh/);
+
+  const syntax = spawnSync("bash", ["-n", swiftScriptPath], { encoding: "utf8" });
+  assert.equal(syntax.status, 0, syntax.stderr);
+});
+
+test("codeintel-scip-swift.sh dry-run planning handles early-cutoff noop, non-Swift noop, Package.swift/pbxproj triggers, and full_index", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-swift-plan-"));
+  try {
+    const mockBin = join(dir, "mock-scip-swift");
+    const callLog = join(dir, "scip-swift-calls.log");
+    writeFileSync(
+      mockBin,
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "--version" ]; then
+  echo "scip-swift 0.3.0 (swift 6.2.4)"
+  exit 0
+fi
+printf 'ARGS=%s\n' "$*" >> "${callLog}"
+out=""
+args=("$@")
+for ((i=0; i<\${#args[@]}; i++)); do
+  if [ "\${args[$i]}" = "--output" ]; then
+    out="\${args[$((i+1))]}"
+  fi
+done
+printf 'MOCK_SWIFT_SCIP' > "$out"
+`,
+    );
+    chmodSync(mockBin, 0o755);
+
+    const latestFile = join(dir, "latest.json");
+    const baseEnv = {
+      ...process.env,
+      CODEINTEL_DRY_RUN: "1",
+      CODEINTEL_SCIP_SWIFT_BIN: mockBin,
+      CODEINTEL_LATEST_JSON_FILE: latestFile,
+      GITSLICE_FOLDER: "/okou-ai/okou/ios",
+      INPUT_SLICE: "okou-ai/okou",
+      INPUT_PATH_PREFIX: "ios",
+    };
+
+    // 1. Body-only Swift edit (api_unchanged_paths) -> early-cutoff noop without invoking scip-swift.
+    writeFileSync(
+      latestFile,
+      JSON.stringify({
+        found: true,
+        index: { id: "ci_swift_1", commit_id: "sha256:base111", indexer_name: "scip-swift", document_count: 120 },
+        diff: {
+          base_commit_id: "sha256:base111",
+          head_commit_id: "sha256:head222",
+          changed_paths: ["ios/Okou/App/ChatView.swift"],
+          deleted_paths: [],
+          api_changed_paths: [],
+          api_unchanged_paths: ["ios/Okou/App/ChatView.swift"],
+        },
+      }),
+    );
+    writeFileSync(callLog, "");
+    const noopBody = await runBashAsync(swiftScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(noopBody.status, 0, noopBody.stderr + noopBody.stdout);
+    assert.match(noopBody.stdout, /mode=noop \(early-cutoff: all 1 changed Swift file\(s\) are body-only/);
+    assert.equal(readFileSync(callLog, "utf8").trim(), "");
+
+    // 2. Non-Swift edit -> noop.
+    writeFileSync(
+      latestFile,
+      JSON.stringify({
+        found: true,
+        index: { id: "ci_swift_1", commit_id: "sha256:base111", indexer_name: "scip-swift" },
+        diff: {
+          base_commit_id: "sha256:base111",
+          head_commit_id: "sha256:head223",
+          changed_paths: ["ios/README.md", "turbo/apps/web/index.ts"],
+          deleted_paths: [],
+          api_changed_paths: [],
+          api_unchanged_paths: [],
+        },
+      }),
+    );
+    const noopOther = await runBashAsync(swiftScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(noopOther.status, 0, noopOther.stderr + noopOther.stdout);
+    assert.match(noopOther.stdout, /mode=noop \(no Swift\/Xcode files changed/);
+    assert.equal(readFileSync(callLog, "utf8").trim(), "");
+
+    // 3. Public API change in .swift -> full rebuild.
+    writeFileSync(
+      latestFile,
+      JSON.stringify({
+        found: true,
+        index: { id: "ci_swift_1", commit_id: "sha256:base111", indexer_name: "scip-swift" },
+        diff: {
+          base_commit_id: "sha256:base111",
+          head_commit_id: "sha256:head224",
+          changed_paths: ["ios/Packages/ChatDomain/Sources/ChatDomain/ChatModels.swift"],
+          deleted_paths: [],
+          api_changed_paths: ["ios/Packages/ChatDomain/Sources/ChatDomain/ChatModels.swift"],
+          api_unchanged_paths: [],
+        },
+      }),
+    );
+    const fullApi = await runBashAsync(swiftScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(fullApi.status, 0, fullApi.stderr + fullApi.stdout);
+    assert.match(fullApi.stdout, /mode=full \(1 Swift file\(s\) changed public API\/signatures/);
+    assert.match(readFileSync(callLog, "utf8"), /ARGS=index \. --output .* --configuration debug --cache-dir /);
+
+    // 4. project.pbxproj change -> full rebuild even if api_unchanged.
+    writeFileSync(callLog, "");
+    writeFileSync(
+      latestFile,
+      JSON.stringify({
+        found: true,
+        index: { id: "ci_swift_1", commit_id: "sha256:base111", indexer_name: "scip-swift" },
+        diff: {
+          base_commit_id: "sha256:base111",
+          head_commit_id: "sha256:head225",
+          changed_paths: ["ios/Okou.xcodeproj/project.pbxproj"],
+          deleted_paths: [],
+          api_changed_paths: [],
+          api_unchanged_paths: ["ios/Okou.xcodeproj/project.pbxproj"],
+        },
+      }),
+    );
+    const fullPbx = await runBashAsync(swiftScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(fullPbx.status, 0, fullPbx.stderr + fullPbx.stdout);
+    assert.match(fullPbx.stdout, /mode=full \(Swift\/Xcode config changed: Okou\.xcodeproj\/project\.pbxproj/);
+
+    // 5. Package.swift change -> full rebuild.
+    writeFileSync(callLog, "");
+    writeFileSync(
+      latestFile,
+      JSON.stringify({
+        found: true,
+        index: { id: "ci_swift_1", commit_id: "sha256:base111", indexer_name: "scip-swift" },
+        diff: {
+          base_commit_id: "sha256:base111",
+          head_commit_id: "sha256:head226",
+          changed_paths: ["ios/Packages/ChatDomain/Package.swift"],
+          deleted_paths: [],
+          api_changed_paths: [],
+          api_unchanged_paths: ["ios/Packages/ChatDomain/Package.swift"],
+        },
+      }),
+    );
+    const fullPkg = await runBashAsync(swiftScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(fullPkg.status, 0, fullPkg.stderr + fullPkg.stdout);
+    assert.match(fullPkg.stdout, /mode=full \(Swift\/Xcode config changed: Packages\/ChatDomain\/Package\.swift/);
+
+    // 6. full_index=true forces full rebuild and invalidates cache docs/manifest while preserving derived-data.
+    const cacheDir = join(dir, ".scip-swift-cache");
+    mkdirSync(join(cacheDir, "docs"), { recursive: true });
+    mkdirSync(join(cacheDir, "derived-data"), { recursive: true });
+    writeFileSync(join(cacheDir, "docs", "stale.scipdoc"), "old");
+    writeFileSync(join(cacheDir, "manifest.json"), "{}");
+    writeFileSync(join(cacheDir, "derived-data", "keep.txt"), "warm");
+    writeFileSync(callLog, "");
+    const forcedFull = await runBashAsync(swiftScriptPath, {
+      cwd: dir,
+      env: { ...baseEnv, INPUT_FULL_INDEX: "true" },
+    });
+    assert.equal(forcedFull.status, 0, forcedFull.stderr + forcedFull.stdout);
+    assert.match(forcedFull.stdout, /mode=full \(full_index requested\)/);
+    assert.equal(existsSync(join(cacheDir, "docs")), false);
+    assert.equal(existsSync(join(cacheDir, "manifest.json")), false);
+    assert.equal(existsSync(join(cacheDir, "derived-data", "keep.txt")), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("codeintel-scip-swift.sh passes xcodebuild/scheme/destination flags, uploads gzipped SCIP via bridge, and handles delete_only & fallbacks", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-swift-bridge-"));
+  const bridgeReqs = [];
+  let latestResponse = { index: null };
+  let postStatusOverride = 0;
+
+  const bridgeServer = await startMockHttpServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks);
+      const u = new URL(req.url, "http://127.0.0.1");
+      bridgeReqs.push({
+        method: req.method,
+        pathname: u.pathname,
+        query: Object.fromEntries(u.searchParams.entries()),
+        deletePaths: u.searchParams.getAll("delete_path"),
+        body,
+      });
+      if (req.method === "GET" && u.pathname === "/codeintel") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(latestResponse));
+        return;
+      }
+      if (req.method === "POST" && u.pathname === "/codeintel") {
+        if (postStatusOverride !== 0) {
+          const code = postStatusOverride;
+          postStatusOverride = 0;
+          res.writeHead(code, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: `forced ${code}` }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "ci_swift_up_1",
+            slice: "okou-ai/okou",
+            commit_id: "sha256:swiftcommit12345678",
+            indexer_name: "scip-swift",
+            document_count: 85,
+            symbol_count: 1420,
+            occurrence_count: 9800,
+          }),
+        );
+        return;
+      }
+      res.writeHead(404);
+      res.end("not found");
+    });
+  });
+
+  try {
+    const mockBinDir = join(dir, "bin");
+    mkdirSync(mockBinDir);
+    const callLog = join(dir, "scip-swift.log");
+    const mockScipSwift = join(mockBinDir, "scip-swift");
+    writeFileSync(
+      mockScipSwift,
+      `#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "--version" ]; then
+  echo "scip-swift 0.3.0 (swift 6.2.4)"
+  exit 0
+fi
+printf 'ARGS=%s\n' "$*" >> "${callLog}"
+out=""
+args=("$@")
+for ((i=0; i<\${#args[@]}; i++)); do
+  if [ "\${args[$i]}" = "--output" ]; then
+    out="\${args[$((i+1))]}"
+  fi
+done
+printf 'RAW_SWIFT_SCIP_PAYLOAD' > "$out"
+`,
+    );
+    chmodSync(mockScipSwift, 0o755);
+
+    const gsAutoLog = join(dir, "gs-auto.jsonl");
+    writeFileSync(
+      join(mockBinDir, "gs-auto"),
+      `#!/usr/bin/env bash
+node -e 'console.log(JSON.stringify(process.argv.slice(1)))' -- "$@" >> ${JSON.stringify(gsAutoLog)}
+if [ "$1" = "artifact" ] && [ "$2" = "upload" ]; then
+  echo '{"id":"art_swift_1","name":"codeintel-swift.scip.gz","codeintel":{"id":"ci_swift_art_1","slice":"okou-ai/okou","commit_id":"sha256:swiftart123","indexer_name":"scip-swift","document_count":10,"symbol_count":20,"occurrence_count":30}}'
+fi
+`,
+    );
+    chmodSync(join(mockBinDir, "gs-auto"), 0o755);
+
+    const baseEnv = {
+      ...process.env,
+      PATH: `${mockBinDir}:${process.env.PATH}`,
+      GITSLICE_BRIDGE_URL: bridgeServer.baseUrl,
+      GITSLICE_FOLDER: "/okou-ai/okou/ios",
+      INPUT_SLICE: "okou-ai/okou",
+      INPUT_PATH_PREFIX: "ios",
+      INPUT_BUILD_TOOL: "xcodebuild",
+      INPUT_SCHEME: "Okou",
+      INPUT_DESTINATION: "generic/platform=iOS Simulator",
+      INPUT_CONFIGURATION: "release",
+      INPUT_SCIP_SWIFT_ARGS: "--no-demangle",
+    };
+
+    // 1. Cold full index: verifies exact scip-swift flags and gzipped bridge upload.
+    writeFileSync(callLog, "");
+    const res = await runBashAsync(swiftScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    const logged = readFileSync(callLog, "utf8");
+    assert.match(logged, /--configuration release/);
+    assert.match(logged, /--build-tool xcodebuild/);
+    assert.match(logged, /--scheme Okou/);
+    assert.match(logged, /--destination generic\/platform=iOS Simulator/);
+    assert.match(logged, /--cache-dir .*\.scip-swift-cache/);
+    assert.match(logged, /--no-demangle/);
+    assert.equal(bridgeReqs.length, 2);
+    assert.equal(bridgeReqs[0].method, "GET");
+    assert.equal(bridgeReqs[0].query.indexer, "scip-swift");
+    assert.equal(bridgeReqs[1].method, "POST");
+    assert.equal(bridgeReqs[1].query.indexer, "scip-swift");
+    assert.equal(bridgeReqs[1].query.indexer_version, "0.3.0");
+    assert.equal(bridgeReqs[1].query.path_prefix, "ios");
+    assert.equal(gunzipSync(bridgeReqs[1].body).toString("utf8"), "RAW_SWIFT_SCIP_PAYLOAD");
+
+    // 2. Delete-only delta skips scip-swift and sends delete_path query params.
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    latestResponse = {
+      found: true,
+      index: { id: "ci_swift_base", commit_id: "sha256:base1", indexer_name: "scip-swift" },
+      diff: {
+        base_commit_id: "sha256:base1",
+        head_commit_id: "sha256:head2",
+        changed_paths: [],
+        deleted_paths: ["ios/Okou/Legacy/OldView.swift"],
+        api_changed_paths: [],
+        api_unchanged_paths: [],
+      },
+    };
+    const delRes = await runBashAsync(swiftScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(delRes.status, 0, delRes.stderr + delRes.stdout);
+    assert.match(delRes.stdout, /mode=delete_only/);
+    assert.equal(readFileSync(callLog, "utf8").trim(), "");
+    assert.equal(bridgeReqs.length, 2);
+    assert.equal(bridgeReqs[1].query.base_index_id, "ci_swift_base");
+    assert.deepEqual(bridgeReqs[1].deletePaths, ["Okou/Legacy/OldView.swift"]);
+
+    // 3. HTTP 412 on delete_only falls back to full scip-swift rebuild.
+    bridgeReqs.length = 0;
+    writeFileSync(callLog, "");
+    postStatusOverride = 412;
+    const fbRes = await runBashAsync(swiftScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(fbRes.status, 0, fbRes.stderr + fbRes.stdout);
+    assert.equal(bridgeReqs.length, 3);
+    assert.match(readFileSync(callLog, "utf8"), /ARGS=index \./);
+    assert.equal(bridgeReqs[2].query.base_index_id, undefined);
+
+    // 4. Fallback to gs-auto artifact upload codeintel-swift.scip.gz when POST /codeintel returns 404.
+    bridgeReqs.length = 0;
+    writeFileSync(gsAutoLog, "");
+    latestResponse = { index: null };
+    postStatusOverride = 404;
+    const artRes = await runBashAsync(swiftScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(artRes.status, 0, artRes.stderr + artRes.stdout);
+    const artCalls = readGsAutoCalls(gsAutoLog);
+    assert.ok(artCalls.some((c) => c[0] === "artifact" && c[1] === "upload" && c[2] === "codeintel-swift.scip.gz"));
+    assert.ok(artCalls.some((c) => c[0] === "set-output" && c[1] === "index_id" && c[2] === "ci_swift_art_1"));
+  } finally {
+    await bridgeServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("codeintel-scip-swift.sh downloads and caches macOS tarball, guards Linux host clearly, and validates inputs", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-swift-dl-"));
+  const downloadReqs = [];
+
+  // Build a real .tar.gz containing a mock scip-swift executable.
+  const stageDir = join(dir, "stage");
+  mkdirSync(stageDir);
+  const stagedBin = join(stageDir, "scip-swift");
+  writeFileSync(
+    stagedBin,
+    `#!/usr/bin/env bash
+set -euo pipefail
+if [ "\${1:-}" = "--version" ]; then
+  echo "scip-swift 0.3.0 (swift 6.2.4)"
+  exit 0
+fi
+out=""
+args=("$@")
+for ((i=0; i<\${#args[@]}; i++)); do
+  if [ "\${args[$i]}" = "--output" ]; then
+    out="\${args[$((i+1))]}"
+  fi
+done
+printf 'DOWNLOADED_SCIP_SWIFT' > "$out"
+`,
+  );
+  chmodSync(stagedBin, 0o755);
+  const tarPath = join(dir, "scip-swift-0.3.0.tar.gz");
+  const tarBuild = spawnSync("tar", ["-czf", tarPath, "-C", stageDir, "scip-swift"], { encoding: "utf8" });
+  assert.equal(tarBuild.status, 0, tarBuild.stderr);
+  const tarBuf = readFileSync(tarPath);
+
+  const releaseServer = await startMockHttpServer((req, res) => {
+    downloadReqs.push(req.url);
+    res.writeHead(200, { "Content-Type": "application/gzip" });
+    res.end(tarBuf);
+  });
+
+  try {
+    const cacheDir = join(dir, ".scip-swift-tool-cache");
+    const baseEnv = {
+      ...process.env,
+      PATH: "/usr/bin:/bin",
+      CODEINTEL_DRY_RUN: "1",
+      CODEINTEL_UNAME_S: "Darwin",
+      CODEINTEL_SCIP_SWIFT_RELEASES_BASE: releaseServer.baseUrl,
+      CODEINTEL_SCIP_SWIFT_CACHE_DIR: cacheDir,
+      INPUT_INDEXER_VERSION: "0.3.0",
+    };
+    delete baseEnv.GITSLICE_BRIDGE_URL;
+    delete baseEnv.GS_CODEINTEL_TOKEN;
+    delete baseEnv.GS_TOKEN;
+
+    // 1. Cold run on Darwin: downloads tarball, extracts & caches binary.
+    const coldRes = await runBashAsync(swiftScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(coldRes.status, 0, coldRes.stderr + coldRes.stdout);
+    assert.equal(downloadReqs.length, 1);
+    assert.equal(downloadReqs[0], "/download/v0.3.0/scip-swift-0.3.0.tar.gz");
+    assert.equal(readFileSync(join(cacheDir, ".version"), "utf8").trim(), "0.3.0");
+
+    // 2. Warm run on Darwin: reuses cached scip-swift with zero downloads.
+    const warmRes = await runBashAsync(swiftScriptPath, { cwd: dir, env: baseEnv });
+    assert.equal(warmRes.status, 0, warmRes.stderr + warmRes.stdout);
+    assert.equal(downloadReqs.length, 1, "expected zero downloads on warm cache hit");
+    assert.match(warmRes.stdout, /reusing cached scip-swift@0\.3\.0/);
+
+    // 3. Linux host without preinstalled scip-swift fails with actionable macOS runner message.
+    const linuxRes = await runBashAsync(swiftScriptPath, {
+      cwd: dir,
+      env: { ...baseEnv, CODEINTEL_UNAME_S: "Linux" },
+    });
+    assert.notEqual(linuxRes.status, 0);
+    assert.match(linuxRes.stderr, /scip-swift requires macOS/);
+    assert.match(linuxRes.stderr, /gs runner start --allow-host-exec --label macos/);
+
+    // 4. Input validation checks.
+    const badTool = await runBashAsync(swiftScriptPath, {
+      cwd: dir,
+      env: { ...baseEnv, INPUT_BUILD_TOOL: "bazel" },
+    });
+    assert.notEqual(badTool.status, 0);
+    assert.match(badTool.stderr, /invalid build_tool/);
+
+    const badCfg = await runBashAsync(swiftScriptPath, {
+      cwd: dir,
+      env: { ...baseEnv, INPUT_CONFIGURATION: "profile" },
+    });
+    assert.notEqual(badCfg.status, 0);
+    assert.match(badCfg.stderr, /invalid configuration/);
+
+    const badCache = await runBashAsync(swiftScriptPath, {
+      cwd: dir,
+      env: { ...baseEnv, INPUT_CACHE_DIR: "../escape" },
+    });
+    assert.notEqual(badCache.status, 0);
+    assert.match(badCache.stderr, /cache_dir must not contain/);
+
+    const badVer = await runBashAsync(swiftScriptPath, {
+      cwd: dir,
+      env: { ...baseEnv, INPUT_INDEXER_VERSION: "0.3.0;id" },
+    });
+    assert.notEqual(badVer.status, 0);
+    assert.match(badVer.stderr, /invalid indexer_version/);
+  } finally {
+    await releaseServer.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
 
 
 

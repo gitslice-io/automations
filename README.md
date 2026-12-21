@@ -25,6 +25,7 @@ Each template lives as a standalone `<name>.yaml` file directly in
 | **SCIP Code Intelligence (TypeScript/JS)** | `//gitslice/automations/codeintel-scip-ts` | _(none — automatic per-run token)_ | `registry.npmjs.org` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count`, `mode` |
 | **SCIP Code Intelligence (Java/Kotlin/Android)** | `//gitslice/automations/codeintel-scip-jvm` | _(none — automatic per-run token)_ | _(container network)_ | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count`, `mode` |
 | **SCIP Code Intelligence (Rust/Cargo)** | `//gitslice/automations/codeintel-scip-rust` | _(none — automatic per-run token)_ | _(container network)_ | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count`, `mode` |
+| **SCIP Code Intelligence (Swift / Xcode)** | `//gitslice/automations/codeintel-scip-swift` | _(none — automatic per-run token)_ | _(macOS host runner)_ | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count`, `mode` |
 
 Inspect any template's full input schema, secrets, network hosts, and available
 tags from the CLI:
@@ -212,7 +213,7 @@ automations:
 
 Pass `rules_json` to enforce multiple architectural boundaries in a single run.
 
-### 9. SCIP Code Intelligence (`codeintel-scip`, `codeintel-scip-ts`, `codeintel-scip-jvm` & `codeintel-scip-rust`)
+### 9. SCIP Code Intelligence (`codeintel-scip`, `codeintel-scip-ts`, `codeintel-scip-jvm`, `codeintel-scip-rust` & `codeintel-scip-swift`)
 
 Generate compiler-grade SCIP code intelligence indexes and upload them directly
 to Gitslice CodeIntelService with **zero user tokens or folder secrets**—every
@@ -280,11 +281,35 @@ automations:
         path_prefix: crates
 ```
 
-All four templates auto-resolve the target slice from the automation's folder
+For SwiftPM and Xcode (iOS / macOS) projects, use `codeintel-scip-swift`
+(`scip-swift` over Apple's `IndexStoreDB` + `SwiftSyntax`, with automatic macOS
+universal binary provisioning, persistent `--cache-dir` caching, and CodeIntel
+v3 early-cutoff fast-path skipping). Because `scip-swift` relies on macOS
+`xcrun` / `libIndexStore.dylib` and Apple SDKs, run it on a macOS self-hosted
+runner (`gs runner start --allow-host-exec --label macos`):
+
+```yaml
+# //acme/ios/.gitslice/automations.yaml
+version: 1
+automations:
+  codeintel-swift:
+    on: [push, manual]
+    paths: ["**/*.swift", "**/Package.swift", "**/Package.resolved", "**/*.xcodeproj/project.pbxproj", "**/*.xcconfig"]
+    action:
+      uses: //gitslice/automations/codeintel-scip-swift
+      runs_on: [macos]
+      with:
+        build_tool: xcodebuild
+        scheme: MyApp
+        destination: "generic/platform=iOS Simulator"
+```
+
+All five templates auto-resolve the target slice from the automation's folder
 (pass `slice`, `workdir`, or `path_prefix` for monorepo subprojects) and emit
 `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`,
 `symbol_count`, and `occurrence_count` outputs (`codeintel-scip-ts`,
-`codeintel-scip-jvm`, and `codeintel-scip-rust` also emit `mode`).
+`codeintel-scip-jvm`, `codeintel-scip-rust`, and `codeintel-scip-swift` also
+emit `mode`).
 
 ## Running Tests & Validation Locally
 

@@ -1,0 +1,84 @@
+# Official first-party reusable template: //gitslice/automations/codeintel-scip-swift
+# Generates and uploads compiler-grade Swift (SwiftPM & Xcode) SCIP code
+# intelligence via scip-swift (IndexStoreDB + SwiftSyntax) with CodeIntel v3
+# early-cutoff skipping, persistent incremental caching, and zero user tokens
+# or folder secrets.
+#
+# Note: scip-swift uses macOS xcrun + libIndexStore.dylib (and Xcode SDKs for
+# iOS/macOS targets), so this template defaults to host execution on a macOS
+# self-hosted runner labeled `macos` (`gs runner start --allow-host-exec --label macos`).
+version: 1
+description: Generate and upload a Swift (SwiftPM / Xcode) SCIP code intelligence index via scip-swift (early-cutoff skip, zero user tokens)
+inputs:
+  slice:
+    type: string
+    description: Optional target slice (account/slice); leave empty to auto-resolve from the automation's folder
+    default: ""
+    pattern: "^(|[A-Za-z0-9_-]+[/:][A-Za-z0-9_-]+)$"
+  workdir:
+    type: string
+    description: Relative working directory containing Package.swift, .xcworkspace, or .xcodeproj
+    default: "."
+  path_prefix:
+    type: string
+    description: Optional sub-root path prefix within the slice for monorepo subprojects (defaults to folder or workdir)
+    default: ""
+  build_tool:
+    type: string
+    description: Swift build backend (auto, swiftpm, or xcodebuild); set xcodebuild when a folder has both Package.swift and .xcodeproj
+    default: auto
+    pattern: "^(auto|swiftpm|xcodebuild)$"
+  scheme:
+    type: string
+    description: Optional Xcode scheme to build when using xcodebuild (auto-detected if the project has a single scheme)
+    default: ""
+  destination:
+    type: string
+    description: Optional xcodebuild destination specifier (e.g. "generic/platform=iOS Simulator" for iOS targets)
+    default: ""
+  configuration:
+    type: string
+    description: Build configuration forwarded to swift build / xcodebuild (debug or release)
+    default: debug
+    pattern: "^(debug|release)$"
+  full_index:
+    type: boolean
+    description: Force a full Swift SCIP rebuild instead of skipping unchanged or body-only commits
+    default: "false"
+  index_only:
+    type: boolean
+    description: Skip the build step and read an existing IndexStore from cache_dir via scip-swift --index-only
+    default: "false"
+  cache_dir:
+    type: string
+    description: Optional incremental cache directory for scip-swift --cache-dir (defaults to .scip-swift-cache inside workdir; set "none" to disable)
+    default: ".scip-swift-cache"
+  setup_command:
+    type: string
+    description: Optional shell command to run before indexing (e.g. codegen, SPM package prep, or xcode-select)
+    default: ""
+  scip_swift_args:
+    type: string
+    description: Optional extra space-separated flags passed to scip-swift index
+    default: ""
+  indexer_version:
+    type: string
+    description: scip-swift GitHub release version to download on macOS if not already in PATH (e.g. 0.3.0 or latest)
+    default: "0.3.0"
+    pattern: "^[vV]?[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$"
+  server_addr:
+    type: string
+    description: Gitslice server address (only used when invoked outside a Gitslice automation run)
+    default: api.gitslice.io:443
+  gs_bin:
+    type: string
+    description: Optional path to a gs CLI binary (only used when invoked outside a Gitslice automation run)
+    default: ""
+timeout: 25m
+retry: 2
+action:
+  bash:
+    runs_on: [macos]
+    network: true
+    checkout: folder
+    script: scripts/codeintel-scip-swift.sh
