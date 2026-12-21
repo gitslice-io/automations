@@ -77,10 +77,11 @@ fi
 
 TMP_DIR="$(mktemp -d)"
 CREATED_DUMMY_GIT=0
+DUMMY_GIT_ROOT=""
 WORK_ABS="$(cd "$WORKDIR" && pwd)"
 cleanup() {
-  if [ "$CREATED_DUMMY_GIT" -eq 1 ] && [ -d "$WORK_ABS/.git" ]; then
-    rm -rf "$WORK_ABS/.git"
+  if [ "$CREATED_DUMMY_GIT" -eq 1 ] && [ -n "$DUMMY_GIT_ROOT" ] && [ -d "$DUMMY_GIT_ROOT/.git" ]; then
+    rm -rf "$DUMMY_GIT_ROOT/.git"
   fi
   rm -rf "$TMP_DIR"
 }
@@ -749,7 +750,7 @@ if [ -n "$JVM_TRUSTSTORE" ]; then
 fi
 
 if ! git -C "$WORK_ABS" rev-parse HEAD >/dev/null 2>&1; then
-  if [ -w "$WORK_ABS" ] && [ ! -e "$WORK_ABS/.git" ] && [ ! -e "$WORK_ABS/.gs" ] && command -v git >/dev/null 2>&1; then
+  if command -v git >/dev/null 2>&1; then
     seed_file=""
     for candidate in gradle.properties settings.gradle.kts settings.gradle build.gradle.kts build.gradle; do
       if [ -f "$WORK_ABS/$candidate" ]; then
@@ -758,14 +759,26 @@ if ! git -C "$WORK_ABS" rev-parse HEAD >/dev/null 2>&1; then
       fi
     done
     if [ -n "$seed_file" ]; then
-      if (
-        git -C "$WORK_ABS" init -q &&
-        git -C "$WORK_ABS" config user.email ci@gitslice.io &&
-        git -C "$WORK_ABS" config user.name ci &&
-        git -C "$WORK_ABS" add "$seed_file" &&
-        git -C "$WORK_ABS" commit -q -m ci
-      ) 2>/dev/null; then
-        CREATED_DUMMY_GIT=1
+      git_seed_root="$WORK_ABS"
+      git_seed_rel=""
+      if [ -n "$EFFECTIVE_DIFF_PREFIX" ]; then
+        cand_root="${WORK_ABS%"/$EFFECTIVE_DIFF_PREFIX"}"
+        if [ "$cand_root" != "$WORK_ABS" ] && [ -n "$cand_root" ] && [ -d "$cand_root" ] && [ -w "$cand_root" ] && [ ! -e "$cand_root/.git" ] && [ ! -e "$cand_root/.gs" ]; then
+          git_seed_root="$cand_root"
+          git_seed_rel="${EFFECTIVE_DIFF_PREFIX}/"
+        fi
+      fi
+      if [ -w "$git_seed_root" ] && [ ! -e "$git_seed_root/.git" ] && [ ! -e "$git_seed_root/.gs" ]; then
+        if (
+          git -C "$git_seed_root" init -q &&
+          git -C "$git_seed_root" config user.email ci@gitslice.io &&
+          git -C "$git_seed_root" config user.name ci &&
+          git -C "$git_seed_root" add "${git_seed_rel}${seed_file}" &&
+          git -C "$git_seed_root" commit -q -m ci
+        ) 2>/dev/null; then
+          CREATED_DUMMY_GIT=1
+          DUMMY_GIT_ROOT="$git_seed_root"
+        fi
       fi
     fi
   fi
