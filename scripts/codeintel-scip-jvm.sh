@@ -656,6 +656,7 @@ fi
 if [ "$USE_LOCAL_CACHES" -eq 1 ] && [ "${CODEINTEL_USE_HOST_ENV:-0}" != "1" ]; then
   export HOME="${CODEINTEL_HOME:-/tmp/gitslice-jvm-home}"
   export ANDROID_HOME="$WORK_ABS/.android-sdk"
+  unset ANDROID_SDK_ROOT
   export GRADLE_USER_HOME="$WORK_ABS/.gradle-home"
   mkdir -p "$HOME" "$ANDROID_HOME" "$GRADLE_USER_HOME"
 fi
