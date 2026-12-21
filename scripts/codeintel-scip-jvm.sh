@@ -748,7 +748,7 @@ if [ -n "$JVM_TRUSTSTORE" ]; then
 fi
 
 if ! git -C "$WORK_ABS" rev-parse HEAD >/dev/null 2>&1; then
-  if [ ! -e "$WORK_ABS/.git" ] && [ ! -e "$WORK_ABS/.gs" ] && command -v git >/dev/null 2>&1; then
+  if [ -w "$WORK_ABS" ] && [ ! -e "$WORK_ABS/.git" ] && [ ! -e "$WORK_ABS/.gs" ] && command -v git >/dev/null 2>&1; then
     seed_file=""
     for candidate in gradle.properties settings.gradle.kts settings.gradle build.gradle.kts build.gradle; do
       if [ -f "$WORK_ABS/$candidate" ]; then
@@ -757,12 +757,15 @@ if ! git -C "$WORK_ABS" rev-parse HEAD >/dev/null 2>&1; then
       fi
     done
     if [ -n "$seed_file" ]; then
-      git -C "$WORK_ABS" init -q
-      git -C "$WORK_ABS" config user.email ci@gitslice.io
-      git -C "$WORK_ABS" config user.name ci
-      git -C "$WORK_ABS" add "$seed_file"
-      git -C "$WORK_ABS" commit -q -m ci
-      CREATED_DUMMY_GIT=1
+      if (
+        git -C "$WORK_ABS" init -q &&
+        git -C "$WORK_ABS" config user.email ci@gitslice.io &&
+        git -C "$WORK_ABS" config user.name ci &&
+        git -C "$WORK_ABS" add "$seed_file" &&
+        git -C "$WORK_ABS" commit -q -m ci
+      ) 2>/dev/null; then
+        CREATED_DUMMY_GIT=1
+      fi
     fi
   fi
 fi
@@ -775,7 +778,18 @@ fi
 # 2. Install or reuse cached scip-java standalone binary.
 SCIP_JAVA_BIN="${CODEINTEL_SCIP_JAVA_BIN:-}"
 if [ -z "$SCIP_JAVA_BIN" ]; then
-  TOOL_CACHE_DIR="${CODEINTEL_SCIP_JAVA_CACHE_DIR:-$WORK_ABS/.scip-java-cache}"
+  TOOL_CACHE_DIR="${CODEINTEL_SCIP_JAVA_CACHE_DIR:-}"
+  if [ -z "$TOOL_CACHE_DIR" ]; then
+    if [ -d "$WORK_ABS/.scip-java-cache" ] && [ -w "$WORK_ABS/.scip-java-cache" ]; then
+      TOOL_CACHE_DIR="$WORK_ABS/.scip-java-cache"
+    elif [ -w "$WORK_ABS" ]; then
+      TOOL_CACHE_DIR="$WORK_ABS/.scip-java-cache"
+    elif [ -n "${GRADLE_USER_HOME:-}" ] && [ -w "${GRADLE_USER_HOME}" ]; then
+      TOOL_CACHE_DIR="${GRADLE_USER_HOME}/.scip-java-cache"
+    else
+      TOOL_CACHE_DIR="$TMP_DIR/scip-java-cache"
+    fi
+  fi
   mkdir -p "$TOOL_CACHE_DIR"
   TOOL_CACHE_DIR="$(cd "$TOOL_CACHE_DIR" && pwd)"
   SCIP_JAVA_BIN="$TOOL_CACHE_DIR/scip-java"
