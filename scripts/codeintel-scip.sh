@@ -72,6 +72,11 @@ if [[ ! "$INDEXER_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]]; then
   exit 2
 fi
 
+if [ -n "$NODE_HEAP_MB" ] && [[ ! "$NODE_HEAP_MB" =~ ^[1-9][0-9]{2,4}$ ]]; then
+  echo "invalid node_heap_mb: $NODE_HEAP_MB (expected integer MiB between 100 and 99999)" >&2
+  exit 2
+fi
+
 if [ "$INDEXER" = "custom" ] && [ -z "$CUSTOM_CMD" ]; then
   echo "command input is required when indexer is 'custom'" >&2
   exit 2

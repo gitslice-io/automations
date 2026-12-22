@@ -78,6 +78,7 @@ fi
 TMP_DIR="$(mktemp -d)"
 CREATED_DUMMY_GIT=0
 DUMMY_GIT_ROOT=""
+CHECKOUT_ROOT="$(pwd)"
 WORK_ABS="$(cd "$WORKDIR" && pwd)"
 cleanup() {
   if [ "$CREATED_DUMMY_GIT" -eq 1 ] && [ -n "$DUMMY_GIT_ROOT" ] && [ -d "$DUMMY_GIT_ROOT/.git" ]; then
@@ -763,7 +764,7 @@ if ! git -C "$WORK_ABS" rev-parse HEAD >/dev/null 2>&1; then
       git_seed_rel=""
       if [ -n "$EFFECTIVE_DIFF_PREFIX" ]; then
         cand_root="${WORK_ABS%"/$EFFECTIVE_DIFF_PREFIX"}"
-        if [ "$cand_root" != "$WORK_ABS" ] && [ -n "$cand_root" ] && [ -d "$cand_root" ] && [ -w "$cand_root" ] && [ ! -e "$cand_root/.git" ] && [ ! -e "$cand_root/.gs" ]; then
+        if [ "$cand_root" != "$WORK_ABS" ] && [ -n "$cand_root" ] && { [ "$cand_root" = "$CHECKOUT_ROOT" ] || [[ "$cand_root" == "$CHECKOUT_ROOT/"* ]]; } && [ -d "$cand_root" ] && [ -w "$cand_root" ] && [ ! -e "$cand_root/.git" ] && [ ! -e "$cand_root/.gs" ]; then
           git_seed_root="$cand_root"
           git_seed_rel="${EFFECTIVE_DIFF_PREFIX}/"
         fi

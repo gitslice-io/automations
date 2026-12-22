@@ -3270,7 +3270,16 @@ printf 'DOWNLOADED_SCIP_SWIFT' > "$out"
       env: { ...baseEnv, INPUT_CACHE_DIR: "../escape" },
     });
     assert.notEqual(badCache.status, 0);
-    assert.match(badCache.stderr, /cache_dir must not contain/);
+    assert.match(badCache.stderr, /cache_dir must be a relative path and must not contain/);
+
+    const absTarget = join(tmpdir(), `gs-swift-abs-cache-${Date.now()}`);
+    const absCache = await runBashAsync(swiftScriptPath, {
+      cwd: dir,
+      env: { ...baseEnv, INPUT_CACHE_DIR: absTarget, INPUT_FULL_INDEX: "true" },
+    });
+    assert.notEqual(absCache.status, 0);
+    assert.match(absCache.stderr, /cache_dir must be a relative path/);
+    assert.equal(existsSync(absTarget), false);
 
     const badVer = await runBashAsync(swiftScriptPath, {
       cwd: dir,
@@ -3281,6 +3290,73 @@ printf 'DOWNLOADED_SCIP_SWIFT' > "$out"
   } finally {
     await releaseServer.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("codeintel-scip.sh rejects NODE_OPTIONS flag injection in node_heap_mb", async () => {
+  const scipScriptPath = fileURLToPath(new URL("../scripts/codeintel-scip.sh", import.meta.url));
+  const dir = mkdtempSync(join(tmpdir(), "gs-scip-heap-"));
+  try {
+    const res = await runBashAsync(scipScriptPath, {
+      cwd: dir,
+      env: {
+        ...process.env,
+        CODEINTEL_DRY_RUN: "1",
+        INPUT_INDEXER: "typescript",
+        INPUT_NODE_HEAP_MB: "4096 --require=/tmp/evil.js",
+      },
+    });
+    assert.notEqual(res.status, 0);
+    assert.match(res.stderr, /invalid node_heap_mb/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("codeintel-scip-jvm.sh confines synthetic git init inside checkout root", async () => {
+  const jvmScriptPath = fileURLToPath(new URL("../scripts/codeintel-scip-jvm.sh", import.meta.url));
+  const outer = mkdtempSync(join(tmpdir(), "gs-scip-jvm-outer-"));
+  const checkout = join(outer, "work");
+  mkdirSync(checkout, { recursive: true });
+  try {
+    writeFileSync(join(checkout, "build.gradle.kts"), 'plugins { id("java") }\n');
+    const gitLog = join(outer, "git-root.log");
+    const fakeScipJava = join(outer, "fake-scip-java");
+    writeFileSync(
+      fakeScipJava,
+      `#!/usr/bin/env bash
+set -euo pipefail
+out=""
+args=("$@")
+for ((i=0; i<\${#args[@]}; i++)); do
+  if [ "\${args[$i]}" = "--output" ]; then
+    out="\${args[$((i+1))]}"
+  fi
+done
+git rev-parse --show-toplevel > ${JSON.stringify(gitLog)} 2>/dev/null || echo "NONE" > ${JSON.stringify(gitLog)}
+printf 'fake-jvm-scip' > "$out"
+`,
+    );
+    chmodSync(fakeScipJava, 0o755);
+
+    // Passing path_prefix="work" matches the checkout directory name; synthetic git init
+    // must stay confined inside `checkout` and never initialize `.git` in `outer`.
+    const res = await runBashAsync(jvmScriptPath, {
+      cwd: checkout,
+      env: {
+        ...process.env,
+        CODEINTEL_DRY_RUN: "1",
+        INPUT_USE_LOCAL_CACHES: "false",
+        INPUT_PATH_PREFIX: "work",
+        CODEINTEL_SCIP_JAVA_BIN: fakeScipJava,
+      },
+    });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    const gitTop = readFileSync(gitLog, "utf8").trim();
+    assert.notEqual(gitTop, outer, "synthetic git init must never climb above checkout root");
+    assert.equal(existsSync(join(outer, ".git")), false);
+  } finally {
+    rmSync(outer, { recursive: true, force: true });
   }
 });
 

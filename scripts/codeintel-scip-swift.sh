@@ -75,8 +75,8 @@ if [[ ! "$SCIP_SWIFT_VERSION" =~ ^[vV]?[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]]; the
   echo "invalid indexer_version: $SCIP_SWIFT_VERSION" >&2
   exit 2
 fi
-if [ -n "$CACHE_DIR_INPUT" ] && [ "$CACHE_DIR_INPUT" != "none" ] && [[ "$CACHE_DIR_INPUT" == *".."* ]]; then
-  echo "cache_dir must not contain .. (got: $CACHE_DIR_INPUT)" >&2
+if [ -n "$CACHE_DIR_INPUT" ] && [ "$CACHE_DIR_INPUT" != "none" ] && [[ "$CACHE_DIR_INPUT" = /* || "$CACHE_DIR_INPUT" == *".."* ]]; then
+  echo "cache_dir must be a relative path and must not contain .. (got: $CACHE_DIR_INPUT)" >&2
   exit 2
 fi
 
@@ -681,10 +681,7 @@ fi
 
 CACHE_ABS=""
 if [ -n "$CACHE_DIR_INPUT" ] && [ "$CACHE_DIR_INPUT" != "none" ]; then
-  case "$CACHE_DIR_INPUT" in
-    /*) CACHE_ABS="$CACHE_DIR_INPUT" ;;
-    *)  CACHE_ABS="$WORK_ABS/$CACHE_DIR_INPUT" ;;
-  esac
+  CACHE_ABS="$WORK_ABS/$CACHE_DIR_INPUT"
   mkdir -p "$CACHE_ABS"
   if [ "$FORCE_FULL" -eq 1 ] && [ "$INDEX_ONLY" -eq 0 ]; then
     # On full_index, invalidate per-file SCIP document cache while preserving
