@@ -20,6 +20,7 @@ Each template lives as a standalone `<name>.yaml` file directly in
 | **Linear Issue Sync** | `//gitslice/automations/linear-sync@v2.0.0` | `LINEAR_API_KEY` | `api.linear.app` | `issue_keys`, `issue_urls`, `synced_count` |
 | **Vercel Deploy** | `//gitslice/automations/vercel-deploy@v2.0.0` | `VERCEL_DEPLOY_HOOK_PATH` | `api.vercel.com` | `job_id`, `job_state` |
 | **Cloudflare Deploy** | `//gitslice/automations/cloudflare-deploy@v2.0.0` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com`, `registry.npmjs.org` | `version_id`, `deployment_url` |
+| **Cloudflare Ops** | `//gitslice/automations/cloudflare-ops` | `CLOUDFLARE_API_TOKEN` | `api.cloudflare.com` | `worker_count`, `latest_version_id`, `deployment_id`, `deleted`, `purge_id` |
 | **Forbid Dependencies** | `//gitslice/automations/forbid-deps` | _(none)_ | _(none)_ | `violations_count`, `checked_files`, `skipped_files`, `truncated`, `status` |
 | **SCIP Code Intelligence (Go)** | `//gitslice/automations/codeintel-scip` | _(none — automatic per-run token)_ | `proxy.golang.org`, `sum.golang.org`, `storage.googleapis.com` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count` |
 | **SCIP Code Intelligence (TypeScript/JS)** | `//gitslice/automations/codeintel-scip-ts` | _(none — automatic per-run token)_ | `registry.npmjs.org` | `index_id`, `slice`, `commit_id`, `indexer_name`, `document_count`, `symbol_count`, `occurrence_count`, `mode` |
@@ -179,6 +180,30 @@ automations:
         build_command: npm run build
         environment: production
         healthcheck_url: https://api.acme.com/healthz
+```
+
+### 7b. Cloudflare Day-2 Operations (`cloudflare-ops`)
+
+Run stateless Cloudflare REST API operations (`selftest`, `list-versions`,
+`rollback-worker`, `delete-worker`, `purge-cache`) inside a fast zero-container
+Dynamic Worker with a sealed `CLOUDFLARE_API_TOKEN`:
+
+```yaml
+version: 1
+automations:
+  delete-worker:
+    on: [manual]
+    manual:
+      roles: [admin]
+      confirm: "Permanently delete the retired Worker?"
+    secrets: [CLOUDFLARE_API_TOKEN]
+    network: [api.cloudflare.com]
+    action:
+      uses: //gitslice/automations/cloudflare-ops
+      with:
+        account_id: "0123456789abcdef0123456789abcdef"
+        operation: delete-worker
+        protected_workers: "acme-web,acme-api"
 ```
 
 ### 8. Forbid Dependencies (`forbid-deps`)

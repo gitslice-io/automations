@@ -1,0 +1,67 @@
+# Official first-party reusable template: //gitslice/automations/cloudflare-ops
+version: 1
+description: Run stateless Cloudflare Day-2 operations (selftest, list-versions, rollback-worker, delete-worker, purge-cache) using a sealed CLOUDFLARE_API_TOKEN
+inputs:
+  operation:
+    type: choice
+    description: Cloudflare API operation to run
+    options: [selftest, list-versions, rollback-worker, delete-worker, purge-cache]
+    default: selftest
+  account_id:
+    type: string
+    description: 32-character Cloudflare account ID (required for selftest, list-versions, rollback-worker, and delete-worker)
+    default: ""
+    pattern: "^([0-9a-fA-F]{32})?$"
+  worker_name:
+    type: string
+    description: Cloudflare Worker script name (required for list-versions, rollback-worker, and delete-worker)
+    default: ""
+    pattern: "^([a-z0-9][a-z0-9-]{0,62})?$"
+  version_id:
+    type: string
+    description: Worker Version UUID to promote to 100% traffic (required for rollback-worker)
+    default: ""
+    pattern: "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})?$"
+  rollback_message:
+    type: string
+    description: Deployment annotation message recorded on rollback-worker
+    default: "gitslice automation cloudflare-ops rollback"
+  queue_name:
+    type: string
+    description: Optional Cloudflare Queue name to delete alongside delete-worker (plus matching event subscriptions)
+    default: ""
+    pattern: "^([a-z0-9][a-z0-9-]{0,62})?$"
+  protected_workers:
+    type: string
+    description: Comma-separated list of Worker names that delete-worker refuses to delete
+    default: ""
+  zone_id:
+    type: string
+    description: 32-character Cloudflare Zone ID (required for purge-cache)
+    default: ""
+    pattern: "^([0-9a-fA-F]{32})?$"
+  purge_urls:
+    type: string
+    description: Comma-separated https:// URLs to purge from Cloudflare cache (for purge-cache)
+    default: ""
+  purge_prefixes:
+    type: string
+    description: Comma-separated URL prefixes without scheme (e.g. example.com/releases/) to purge (for purge-cache)
+    default: ""
+  purge_tags:
+    type: string
+    description: Comma-separated Cache-Tag values to purge (for purge-cache)
+    default: ""
+  purge_everything:
+    type: boolean
+    description: Set true to purge all cached assets in zone_id (for purge-cache)
+    default: "false"
+  dry_run:
+    type: boolean
+    description: Inspect and validate target Cloudflare resources without mutating them
+    default: "false"
+secrets: [CLOUDFLARE_API_TOKEN]
+network: [api.cloudflare.com]
+timeout: 2m
+action:
+  worker: workers/cloudflare-ops.js
